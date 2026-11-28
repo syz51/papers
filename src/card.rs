@@ -1,7 +1,8 @@
-//! `papers card`: a paper card (`rf.paper-card/1`, DR043). One headless
-//! Claude call reads a paper's local text, with the card prompt as its system
-//! prompt, and writes items of `field`, `value` and `quote`. Each item is then
-//! checked with claimcheck's text forms, and no model takes part:
+//! `papers card`: a paper card (`rf.paper-card/1`, DR043, DR051). One headless
+//! model call (default: Gemini 4 Neon via `agy-run`) reads a paper's local
+//! text, with the card prompt as its system prompt, and writes items of
+//! `field`, `value` and `quote`. Each item is then checked with claimcheck's
+//! text forms, and no model takes part:
 //!
 //! - the quote has at least [`MIN_WORDS`] words;
 //! - the quote is one contiguous passage of the text, as claimcheck matches a
@@ -43,12 +44,9 @@ pub const MIN_WORDS: usize = 8;
 pub const MIN_KEPT_PERCENT: usize = 80;
 /// The quote and number checks: claimcheck's text forms, as a library.
 pub const CHECKER: &str = "claimcheck 0.10.0";
-/// The default cap of `papers card --preflight` on a request's prompt tokens:
-/// a cost check only. `claude-experiment preflight` checks for the leaked
-/// account and environment blocks directly (exit 4). With `--json-schema` the
-/// canary makes two requests, and the second carries the first reply: on
-/// 2026-11-12 a clean preflight took 1633-1731 prompt tokens on Haiku (1188 of
-/// them the card prompt and schema). Raise it when the prompt or schema grows.
+/// The default cap passed to `<[papers] card_command> preflight --cap <cap>`
+/// by `papers card --preflight`. For wrappers that enforce a prompt-token cap,
+/// raise it when the card prompt or schema grows.
 pub const PREFLIGHT_CAP: u32 = 2500;
 /// The longest the preflight's canary call may take.
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -153,7 +151,7 @@ pub struct CardText {
     pub sha256: String,
 }
 
-/// Tokens and cost of the call, as the `claude` command reported them.
+/// Tokens and cost of the call, as the card command reported them.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
     /// Input tokens, cached ones included.
@@ -468,15 +466,16 @@ pub fn check(text: &str, items: &[Written]) -> Checked {
     out
 }
 
-/// The items and usage of a `claude -p --output-format json` reply for
-/// `model`. The usage is that of `model` alone when the reply breaks it down
-/// by model, so a helper model's tokens are not counted.
+/// The items and usage of a `--output-format json` reply (such as from
+/// `agy-run`) for `model`. The usage is that of `model` alone when the reply
+/// breaks it down by model, so a helper model's tokens are not counted.
 pub fn parse_reply(bytes: &[u8], model: &str) -> Result<(Vec<Written>, Usage), String> {
     let reply: Value =
         serde_json::from_slice(bytes).map_err(|e| format!("the reply is not JSON: {e}"))?;
     if reply.get("is_error").and_then(Value::as_bool) == Some(true) {
         let why = reply
             .get("result")
+            .or_else(|| reply.get("error"))
             .and_then(Value::as_str)
             .unwrap_or("no reason given");
         return Err(format!("the call failed: {why}"));
@@ -504,6 +503,7 @@ pub fn parse_reply(bytes: &[u8], model: &str) -> Result<(Vec<Written>, Usage), S
                 output_tokens: n(&u, "output_tokens"),
                 cost_usd: reply
                     .get("total_cost_usd")
+                    .or_else(|| reply.get("cost_usd"))
                     .and_then(Value::as_f64)
                     .map(round4),
             }
@@ -516,12 +516,61 @@ fn round4(x: f64) -> f64 {
     (x * 10_000.0).round() / 10_000.0
 }
 
-/// The card call's command: `config.claude`, then `before` (such as
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn on_path(program: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(program)))
+}
+
+/// Resolves the configured card command executable: expands a leading `~/`
+/// against `$HOME`, and when the default `agy-run` is not on `PATH`, falls
+/// back to `$HOME/.local/bin/agy-run` if present.
+fn resolve_program(program: &str) -> PathBuf {
+    if let Some(rest) = program.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    if program == crate::config::DEFAULT_CARD_COMMAND
+        && !on_path(program)
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        let fallback = PathBuf::from(home).join(".local/bin").join(program);
+        if is_executable_file(&fallback) {
+            return fallback;
+        }
+    }
+    PathBuf::from(program)
+}
+
+/// The card call's command: `config.card_command`, then `before` (such as
 /// `preflight --cap N`), then the call's flags, run in an empty directory with
 /// the card prompt as its system prompt file.
-fn command<'a>(config: &'a Config, before: &[String]) -> Result<(&'a str, Command), String> {
-    let [program, args @ ..] = config.claude.as_slice() else {
-        return Err("[papers] claude is empty; it names the command that runs Claude Code".into());
+fn command(config: &Config, before: &[String]) -> Result<(String, Command), String> {
+    let [program, args @ ..] = config.card_command.as_slice() else {
+        return Err(
+            "[papers] card_command is empty; it names the command that runs the card model (default: agy-run)"
+                .into(),
+        );
     };
     let at = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
     // Outside the working directory, which stays empty. Named by its sha256
@@ -545,7 +594,8 @@ fn command<'a>(config: &'a Config, before: &[String]) -> Result<(&'a str, Comman
         std::fs::write(&tmp, PROMPT).map_err(|e| at(&tmp, e))?;
         std::fs::rename(&tmp, &prompt).map_err(|e| at(&prompt, e))?;
     }
-    let mut command = Command::new(program);
+    let resolved = resolve_program(program);
+    let mut command = Command::new(&resolved);
     command
         .args(args)
         .args(before)
@@ -564,23 +614,21 @@ fn command<'a>(config: &'a Config, before: &[String]) -> Result<(&'a str, Comman
             REPLY_SCHEMA.trim(),
         ])
         .current_dir(&work);
-    Ok((program, command))
+    Ok((resolved.display().to_string(), command))
 }
 
-/// Runs the card call: `config.claude` with the paper text on standard input,
-/// in an empty directory, with no tools, settings sources, MCP servers or
-/// slash commands. Gives the raw reply.
+/// Runs the card call: `config.card_command` with the paper text on standard
+/// input, in an empty directory, with no tools, settings sources, MCP servers
+/// or slash commands. Gives the raw reply.
 fn call(config: &Config, text: Vec<u8>) -> Result<Vec<u8>, String> {
     let (program, command) = command(config, &[])?;
-    pdf::run_with_input(program, command, Some(text), TIMEOUT, MAX_REPLY)
+    pdf::run_with_input(&program, command, Some(text), TIMEOUT, MAX_REPLY)
 }
 
-/// `papers card --preflight`: runs `<[papers] claude> preflight --cap <cap>`
-/// with the card call's flags, as `claude-experiment` takes it, before a batch
-/// of cards. Errs when it fails, with its last line of standard error, which
-/// names the cause: exit 4 when a canary request still holds the account or
-/// environment block or none reached the proxy, exit 3 when a request's prompt
-/// tokens exceed `cap` or no usage was seen.
+/// `papers card --preflight`: runs `<[papers] card_command> preflight --cap <cap>`
+/// with the card call's flags (e.g. `agy-run preflight`), before a batch of
+/// cards. Errs when it fails, with its last line of standard error naming the
+/// cause.
 pub fn preflight(config: &Config, cap: u32) -> Result<bool, String> {
     if !config.cards {
         return Err(
@@ -592,10 +640,10 @@ pub fn preflight(config: &Config, cap: u32) -> Result<bool, String> {
     let (program, command) = command(config, &before)?;
     println!(
         "preflight: {} preflight --cap {cap} ({} with the card flags)",
-        config.claude.join(" "),
+        config.card_command.join(" "),
         config.card_model
     );
-    pdf::run_with_input(program, command, None, PREFLIGHT_TIMEOUT, MAX_REPLY)
+    pdf::run_with_input(&program, command, None, PREFLIGHT_TIMEOUT, MAX_REPLY)
         .map_err(|e| format!("{e}; start no cards"))?;
     println!("preflight passed");
     Ok(true)
@@ -634,7 +682,7 @@ fn text_of(entry: &registry::Reference, docling: bool) -> Result<&registry::Text
 }
 
 /// `papers card`: makes and stores the card of entry `key`, or only checks
-/// the saved raw reply `reply` without calling Claude or storing a card.
+/// the saved raw reply `reply` without calling the model or storing a card.
 /// Returns false when the card keeps too few items to be stored.
 pub fn run(
     config: &Config,
@@ -682,7 +730,7 @@ pub fn run(
         && old.model == config.card_model
     {
         println!(
-            "already have {shown} (same text, prompt and model); not calling Claude (--force to make it again)"
+            "already have {shown} (same text, prompt and model); not calling the model (--force to make it again)"
         );
         return Ok(true);
     }
@@ -692,7 +740,7 @@ pub fn run(
         None => {
             println!(
                 "calling {} for key {key} ({} on {})",
-                config.claude.join(" "),
+                config.card_command.join(" "),
                 config.card_model,
                 text.path
             );
@@ -1065,5 +1113,21 @@ mod tests {
         );
         let e = parse_reply(br#"{"is_error":true,"result":"usage limit"}"#, "m").unwrap_err();
         assert!(e.contains("usage limit"), "{e}");
+
+        // agy-run --output-format json shape (no modelUsage, top-level cost_usd).
+        let agy = br#"{"is_error":false,"text":"{\"items\":[]}","structured_output":{"items":[{"field":"task","value":"v","quote":"q"}]},"model":"gemini-4-neon","effort":"low","tools":[],"stop_reason":"end_turn","duration_ms":7511,"num_turns":1,"usage":{"input_tokens":14024,"output_tokens":98,"thinking_tokens":84,"cache_read_tokens":0,"total_tokens":14122},"cost_usd":0,"session_id":"s1"}"#;
+        let (items, usage) = parse_reply(agy, "gemini-4-neon").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            usage,
+            Usage {
+                input_tokens: 14024,
+                output_tokens: 98,
+                cost_usd: Some(0.0),
+            }
+        );
+        let e =
+            parse_reply(br#"{"is_error":true,"error":"timed out"}"#, "gemini-4-neon").unwrap_err();
+        assert!(e.contains("timed out"), "{e}");
     }
 }

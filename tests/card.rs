@@ -1,4 +1,4 @@
-//! `papers card` with a stand-in for Claude Code: the switch, the call, the
+//! `papers card` with a stand-in for `agy-run`: the switch, the call, the
 //! checks, the gate, the stored card and its stale report.
 
 use std::path::PathBuf;
@@ -8,10 +8,11 @@ use sha2::{Digest, Sha256};
 
 const TEXT: &str = "A Synthetic Title\n\nAbstract\nWe train a parser on the Penn Treebank and reach an F1\nof 92.4 on section 23, which beats the baseline by 1.2 points.\nThe method fails on long sentences with more than forty words.\n";
 
-/// Stands in for `claude`: records its arguments, working directory and
+/// Stands in for `agy-run`: records its arguments, working directory and
 /// standard input, then prints `reply.json` and exits with the code in
 /// `exit-code`, else 0.
-const STUB: &str = r#"dir=$(dirname "$0")
+const STUB: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
 for a in "$@"; do printf '%s\n' "$a"; done > "$dir/args"
 pwd > "$dir/cwd"
 ls -A | wc -l | tr -d ' ' > "$dir/cwd-entries"
@@ -37,12 +38,12 @@ fn project(name: &str, cards: bool) -> Project {
     let dir = std::env::temp_dir().join(format!("papers-card-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("sources/text")).unwrap();
-    std::fs::write(dir.join("claude.sh"), STUB).unwrap();
+    std::fs::write(dir.join("agy-run.sh"), STUB).unwrap();
     std::fs::write(
         dir.join("research.toml"),
         format!(
-            "[papers]\nregistry = \"refs.jsonl\"\ncards = {cards}\nclaude = [\"sh\", \"{}\"]\n",
-            dir.join("claude.sh").display()
+            "[papers]\nregistry = \"refs.jsonl\"\ncards = {cards}\ncard_command = [\"sh\", \"{}\"]\n",
+            dir.join("agy-run.sh").display()
         ),
     )
     .unwrap();
@@ -61,9 +62,9 @@ fn project(name: &str, cards: bool) -> Project {
     Project { dir }
 }
 
-/// A reply with `good` items whose quotes are found and whose numbers are in
-/// them, one item with a number absent from its quote, and `bad` items whose
-/// quotes are not in the text.
+/// A reply (matching `agy-run --output-format json`) with `good` items whose
+/// quotes are found and whose numbers are in them, one item with a number
+/// absent from its quote, and `bad` items whose quotes are not in the text.
 fn reply(good: usize, bad: usize) -> String {
     let mut items = Vec::new();
     for _ in 0..good {
@@ -74,11 +75,17 @@ fn reply(good: usize, bad: usize) -> String {
         items.push(serde_json::json!({"field":"limit","value":"It fails on long texts.","quote":"The method fails on very long documents and on sentences alike"}));
     }
     serde_json::json!({
-        "type": "result", "is_error": false, "result": "",
+        "is_error": false,
+        "text": "",
         "structured_output": {"items": items},
-        "total_cost_usd": 0.2,
-        "usage": {"input_tokens": 1, "output_tokens": 1},
-        "modelUsage": {"claude-haiku-5-5": {"inputTokens": 10, "cacheCreationInputTokens": 100, "cacheReadInputTokens": 1000, "outputTokens": 500, "costUSD": 0.11}}
+        "model": "gemini-4-neon",
+        "effort": "low",
+        "tools": [],
+        "stop_reason": "end_turn",
+        "duration_ms": 1200,
+        "num_turns": 1,
+        "usage": {"input_tokens": 1110, "output_tokens": 500, "thinking_tokens": 64, "cache_read_tokens": 0, "total_tokens": 1610},
+        "cost_usd": 0
     })
     .to_string()
 }
@@ -143,7 +150,7 @@ fn a_card_keeps_checked_items_and_counts_the_dropped() {
         "-p",
         "--strict-mcp-config",
         "--disable-slash-commands",
-        "claude-haiku-5-5",
+        "gemini-4-neon",
     ] {
         assert!(args.contains(&want), "{want} missing from {args:?}");
     }
@@ -168,10 +175,11 @@ fn a_card_keeps_checked_items_and_counts_the_dropped() {
     assert_eq!(card["class"], "generated");
     assert_eq!(card["text"]["path"], "sources/text/4.txt");
     assert_eq!(card["text"]["sha256"], sha256(TEXT.as_bytes()));
-    assert_eq!(card["model"], "claude-haiku-5-5");
+    assert_eq!(card["model"], "gemini-4-neon");
     assert_eq!(card["checker"], "claimcheck 0.10.0");
     assert_eq!(card["usage"]["input_tokens"], 1110);
     assert_eq!(card["usage"]["output_tokens"], 500);
+    assert_eq!(card["usage"]["cost_usd"], 0.0);
     assert_eq!(card["written"], 10);
     assert_eq!(card["dropped"], 1);
     assert_eq!(card["dropped_by"]["number"], 1);
@@ -326,8 +334,8 @@ fn preflight_runs_the_card_flags_through_the_command_and_fails_on_its_exit() {
     assert!(shown(&out).contains("start no cards"), "{}", shown(&out));
     assert_eq!(p.read("args").unwrap().lines().nth(2), Some("777"));
 
-    // claude-experiment exits 4 when a canary request still holds the
-    // account or environment block; the default cap does not hide it.
+    // A wrapper that exits 4 (for example a canary failure) fails preflight
+    // regardless of the default cap.
     std::fs::write(p.dir.join("exit-code"), "4").unwrap();
     let out = p.papers(&["card", "--preflight"]);
     assert_eq!(out.status.code(), Some(2), "{}", shown(&out));
@@ -356,4 +364,79 @@ fn preflight_needs_cards_switched_on() {
     assert_eq!(out.status.code(), Some(2), "{}", shown(&out));
     assert!(shown(&out).contains("cards = true"), "{}", shown(&out));
     assert_eq!(p.calls(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn default_card_command_uses_agy_run_and_falls_back_to_home_local_bin() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let p = project("default-agy-run", true);
+    std::fs::write(
+        p.dir.join("research.toml"),
+        "[papers]\nregistry = \"refs.jsonl\"\ncards = true\n",
+    )
+    .unwrap();
+
+    // Put an executable stub at $HOME/.local/bin/agy-run and omit it from PATH,
+    // so papers must resolve the ~/.local/bin/agy-run fallback automatically.
+    let home = p.dir.join("fake-home");
+    let local_bin = home.join(".local/bin");
+    std::fs::create_dir_all(&local_bin).unwrap();
+    let stub = local_bin.join("agy-run");
+    std::fs::write(&stub, STUB).unwrap();
+    let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&stub, perms).unwrap();
+    std::fs::write(local_bin.join("reply.json"), reply(9, 0)).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_papers"))
+        .args(["card", "--key", "4"])
+        .current_dir(&p.dir)
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("run papers");
+    assert!(out.status.success(), "{}", shown(&out));
+    let card: serde_json::Value =
+        serde_json::from_str(&p.read("sources/cards/4.json").unwrap()).unwrap();
+    assert_eq!(card["model"], "gemini-4-neon");
+    assert_eq!(card["items"].as_array().unwrap().len(), 9);
+    let args = std::fs::read_to_string(local_bin.join("args")).unwrap();
+    assert!(args.lines().any(|l| l == "gemini-4-neon"), "{args}");
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_claude_config_key_and_tilde_expansion_still_work() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let p = project("legacy-tilde", true);
+    let home = p.dir.join("fake-home");
+    let bin = home.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let stub = bin.join("custom-agy-run");
+    std::fs::write(&stub, STUB).unwrap();
+    let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&stub, perms).unwrap();
+    std::fs::write(bin.join("reply.json"), reply(9, 0)).unwrap();
+
+    std::fs::write(
+        p.dir.join("research.toml"),
+        "[papers]\nregistry = \"refs.jsonl\"\ncards = true\nclaude = [\"~/.local/bin/custom-agy-run\"]\n",
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_papers"))
+        .args(["card", "--key", "4"])
+        .current_dir(&p.dir)
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("run papers");
+    assert!(out.status.success(), "{}", shown(&out));
+    let card: serde_json::Value =
+        serde_json::from_str(&p.read("sources/cards/4.json").unwrap()).unwrap();
+    assert_eq!(card["model"], "gemini-4-neon");
 }

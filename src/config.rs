@@ -56,7 +56,10 @@ struct RawPapers {
     cards: Option<bool>,
     /// Where `papers card` writes `<key>.json`.
     card_dir: Option<PathBuf>,
-    /// The command that runs Claude Code in print mode for `papers card`.
+    /// The command that runs a headless model for `papers card`.
+    card_command: Option<Vec<String>>,
+    /// Legacy alias for `card_command`, kept so older `research.toml` files
+    /// continue to load.
     claude: Option<Vec<String>>,
     /// The model `papers card` asks for.
     card_model: Option<String>,
@@ -92,8 +95,8 @@ pub struct Config {
     pub cards: bool,
     /// `[papers] card_dir`, else [`DEFAULT_CARD_DIR`].
     pub card_dir: PathBuf,
-    /// `[papers] claude`, else [`DEFAULT_CLAUDE`].
-    pub claude: Vec<String>,
+    /// `[papers] card_command` (or legacy `claude`), else [`DEFAULT_CARD_COMMAND`].
+    pub card_command: Vec<String>,
     /// `[papers] card_model`, else [`DEFAULT_CARD_MODEL`].
     pub card_model: String,
     /// `<state_dir>/papers`: the replies and the empty working directory of
@@ -121,11 +124,14 @@ pub const DEFAULT_DOCLING: [&str; 8] = [
 ];
 /// Where paper cards go, relative to the project root.
 pub const DEFAULT_CARD_DIR: &str = "sources/cards";
-/// The command that runs Claude Code; `papers card` appends `-p` and its options.
-pub const DEFAULT_CLAUDE: &str = "claude";
-/// The card model: Haiku 5.5, measured on the twenty pilot papers
-/// (research-factory-213). The pilot of DR043 used a Sonnet model.
-pub const DEFAULT_CARD_MODEL: &str = "claude-haiku-5-5";
+/// The command that runs the card model (`agy-run` by default, falling back to
+/// `~/.local/bin/agy-run` when not on `PATH`); `papers card` appends `-p` and
+/// its options.
+pub const DEFAULT_CARD_COMMAND: &str = "agy-run";
+/// The card model: Gemini 4 Neon via Antigravity (`agy-run`, DR051,
+/// research-factory-746). Earlier pilots (DR043, research-factory-213) used
+/// Claude models.
+pub const DEFAULT_CARD_MODEL: &str = "gemini-4-neon";
 /// Note status → registry depth unless `[papers] status_depth` says otherwise.
 /// `read` is `method`, not `full`: the status does not prove a full-text read.
 pub const DEFAULT_STATUS_DEPTH: [(&str, &str); 2] = [("read", "method"), ("skimmed", "abstract")];
@@ -150,6 +156,12 @@ impl Config {
         let text =
             std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         let raw: RawFile = toml::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+        if raw.papers.card_command.is_some() && raw.papers.claude.is_some() {
+            return Err(format!(
+                "{}: set [papers] card_command or legacy claude, not both",
+                file.display()
+            ));
+        }
         let root = file
             .parent()
             .map(Path::to_owned)
@@ -197,7 +209,10 @@ impl Config {
                 .unwrap_or_else(|| DEFAULT_DOCLING.map(str::to_owned).to_vec()),
             cards: p.cards.unwrap_or(false),
             card_dir: at(p.card_dir.as_deref().unwrap_or(Path::new(DEFAULT_CARD_DIR))),
-            claude: p.claude.unwrap_or_else(|| vec![DEFAULT_CLAUDE.to_owned()]),
+            card_command: p
+                .card_command
+                .or(p.claude)
+                .unwrap_or_else(|| vec![DEFAULT_CARD_COMMAND.to_owned()]),
             card_model: p
                 .card_model
                 .unwrap_or_else(|| DEFAULT_CARD_MODEL.to_owned()),
@@ -288,6 +303,41 @@ mod tests {
             Path::new("/work/archive/.research/papers/cache")
         );
         assert!(c.catalogue.is_none() && !c.template_configured);
+        assert_eq!(c.card_command, vec!["agy-run"]);
+        assert_eq!(c.card_model, "gemini-4-neon");
+    }
+
+    #[test]
+    fn card_command_and_legacy_claude_alias_load_and_conflict() {
+        let dir = temp("card-command");
+        let cmd_file = dir.join("cmd.toml");
+        std::fs::write(
+            &cmd_file,
+            "[papers]\ncard_command = [\"~/.local/bin/agy-run\"]\ncard_model = \"gemini-4-neon\"\n",
+        )
+        .unwrap();
+        let c = Config::load(Some(&cmd_file), &dir).unwrap();
+        assert_eq!(c.card_command, vec!["~/.local/bin/agy-run"]);
+        assert_eq!(c.card_model, "gemini-4-neon");
+
+        let legacy_file = dir.join("legacy.toml");
+        std::fs::write(
+            &legacy_file,
+            "[papers]\nclaude = [\"/usr/local/bin/agy-run\"]\n",
+        )
+        .unwrap();
+        let c = Config::load(Some(&legacy_file), &dir).unwrap();
+        assert_eq!(c.card_command, vec!["/usr/local/bin/agy-run"]);
+
+        let both_file = dir.join("both.toml");
+        std::fs::write(
+            &both_file,
+            "[papers]\ncard_command = [\"agy-run\"]\nclaude = [\"agy-run\"]\n",
+        )
+        .unwrap();
+        let err = Config::load(Some(&both_file), &dir).unwrap_err();
+        assert!(err.contains("not both"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
