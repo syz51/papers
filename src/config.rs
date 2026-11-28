@@ -124,11 +124,11 @@ pub const DEFAULT_DOCLING: [&str; 8] = [
 ];
 /// Where paper cards go, relative to the project root.
 pub const DEFAULT_CARD_DIR: &str = "sources/cards";
-/// The command that runs the card model (`agy-run` by default, falling back to
-/// `~/.local/bin/agy-run` when not on `PATH`); `papers card` appends `-p` and
-/// its options.
-pub const DEFAULT_CARD_COMMAND: &str = "agy-run";
-/// The card model: Gemini 4 Neon via Antigravity (`agy-run`, DR051,
+/// The command that runs the card model (official Antigravity CLI `agy` by
+/// default, falling back to `~/.local/bin/agy` when not on `PATH`); `papers
+/// card` invokes it in headless `stream-json` mode.
+pub const DEFAULT_CARD_COMMAND: &str = "agy";
+/// The card model: Gemini 4 Neon via official Antigravity CLI (`agy`, DR051,
 /// research-factory-746). Earlier pilots (DR043, research-factory-213) used
 /// Claude models.
 pub const DEFAULT_CARD_MODEL: &str = "gemini-4-neon";
@@ -303,7 +303,7 @@ mod tests {
             Path::new("/work/archive/.research/papers/cache")
         );
         assert!(c.catalogue.is_none() && !c.template_configured);
-        assert_eq!(c.card_command, vec!["agy-run"]);
+        assert_eq!(c.card_command, vec!["agy"]);
         assert_eq!(c.card_model, "gemini-4-neon");
     }
 
@@ -313,26 +313,26 @@ mod tests {
         let cmd_file = dir.join("cmd.toml");
         std::fs::write(
             &cmd_file,
-            "[papers]\ncard_command = [\"~/.local/bin/agy-run\"]\ncard_model = \"gemini-4-neon\"\n",
+            "[papers]\ncard_command = [\"~/.local/bin/agy\"]\ncard_model = \"gemini-4-neon\"\n",
         )
         .unwrap();
         let c = Config::load(Some(&cmd_file), &dir).unwrap();
-        assert_eq!(c.card_command, vec!["~/.local/bin/agy-run"]);
+        assert_eq!(c.card_command, vec!["~/.local/bin/agy"]);
         assert_eq!(c.card_model, "gemini-4-neon");
 
         let legacy_file = dir.join("legacy.toml");
         std::fs::write(
             &legacy_file,
-            "[papers]\nclaude = [\"/usr/local/bin/agy-run\"]\n",
+            "[papers]\nclaude = [\"/usr/local/bin/agy\"]\n",
         )
         .unwrap();
         let c = Config::load(Some(&legacy_file), &dir).unwrap();
-        assert_eq!(c.card_command, vec!["/usr/local/bin/agy-run"]);
+        assert_eq!(c.card_command, vec!["/usr/local/bin/agy"]);
 
         let both_file = dir.join("both.toml");
         std::fs::write(
             &both_file,
-            "[papers]\ncard_command = [\"agy-run\"]\nclaude = [\"agy-run\"]\n",
+            "[papers]\ncard_command = [\"agy\"]\nclaude = [\"agy\"]\n",
         )
         .unwrap();
         let err = Config::load(Some(&both_file), &dir).unwrap_err();

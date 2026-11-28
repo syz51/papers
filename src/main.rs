@@ -278,12 +278,12 @@ enum Command {
         dry_run: bool,
     },
     /// Make the paper card (rf.paper-card/1) of a registered paper: one
-    /// headless model call (default: Gemini 4 Neon via `agy-run`) on its local
-    /// text, then a check of every item. An item is kept only when its quote,
-    /// of at least 8 words, is found in the text and every number of its value
-    /// is in its quote. A card that keeps under 80% of its items is not stored;
-    /// the message names the main cause, the reply or a suspected
-    /// text-extraction fault. Off unless `[papers] cards = true`.
+    /// headless model call (default: Gemini 4 Neon via official Antigravity CLI
+    /// `agy`) on its local text, then a check of every item. An item is kept
+    /// only when its quote, of at least 8 words, is found in the text and every
+    /// number of its value is in its quote. A card that keeps under 80% of its
+    /// items is not stored; the message names the main cause, the reply or a
+    /// suspected text-extraction fault. Off unless `[papers] cards = true`.
     Card {
         /// The registry key.
         #[arg(long, required_unless_present = "preflight")]
@@ -297,14 +297,14 @@ enum Command {
         /// Only check a saved raw reply: no call, nothing stored.
         #[arg(long, value_name = "FILE")]
         reply: Option<PathBuf>,
-        /// Make no card: run `<[papers] card_command> preflight --cap <cap>`
-        /// with the card call's flags (default: `agy-run preflight`), and exit
-        /// 2 when it fails or takes over 5 minutes. Run it before a batch of
-        /// cards; its last line of standard error names the cause.
+        /// Make no card: send a minimal canary prompt through `[papers] card_command`
+        /// (default: official `agy`) with the card call's strict settings and
+        /// schema, and exit 2 if it fails, calls a disallowed tool, exceeds
+        /// `--cap`, or takes over 5 minutes. Run it before a batch of cards.
         #[arg(long, conflicts_with_all = ["key", "docling", "force", "reply"])]
         preflight: bool,
-        /// The preflight's prompt-token cap passed to
-        /// `<[papers] card_command> preflight --cap <cap>` (default 2500).
+        /// Optional prompt-token cap enforced on `papers card --preflight`
+        /// (off unless given).
         // `requires = "preflight"` would pass: a flag counts as present at false.
         #[arg(long, conflicts_with = "key")]
         cap: Option<u32>,
@@ -1193,7 +1193,7 @@ fn main() -> ExitCode {
             preflight: true,
             cap,
             ..
-        } => card::preflight(&config, cap.unwrap_or(card::PREFLIGHT_CAP)),
+        } => card::preflight(&config, cap),
         Command::Card {
             key,
             docling,

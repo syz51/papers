@@ -56,7 +56,7 @@ This needs Rust 1.99 or newer (edition 2024). `papers read` can retry a page tha
 | `registry attach` | Record a text file already in the project in an entry's `texts`, with its sha256, and update its manifest | `papers registry attach --key 12 --text sources/text/12.txt --origin <url> --extraction layout` |
 | `registry record-pdfs` | Record `pdf_sha256` for texts saved before `read` recorded it, when the saved PDF reproduces the text; no network request | `papers registry record-pdfs --dry-run` |
 | `registry abstracts` | Fill the `abstract` field of entries that have none, from arXiv and OpenAlex by id; no PDF download | `papers registry abstracts --dry-run` |
-| `card` | Make a paper card (`rf.paper-card/1`) from an entry's local text with one headless model call (default: Gemini 4 Neon via `agy-run`); keep only items whose quotes check. Off unless `[papers] cards = true` | `papers card --key 12` |
+| `card` | Make a paper card (`rf.paper-card/1`) from an entry's local text with one headless model call (default: Gemini 4 Neon via official Antigravity CLI `agy`); keep only items whose quotes check. Off unless `[papers] cards = true` | `papers card --key 12` |
 | `structure` | Write the `rf.paper-structure/1` sidecar of texts: pages, section spans, the reference list, the registry entries it cites and Markdown tables | `papers structure --all` |
 | `verify` | Compare registry entries (or notes) with arXiv, Crossref, OpenAlex | `papers verify --keys 12,40 --format jsonl` |
 | `read` | Download an open-access PDF and extract its text (plain or layout), with a sha256 manifest; or convert the saved PDF with Docling as a second text | `papers read --key 12 --record --extraction layout` |
@@ -120,7 +120,7 @@ cache_dir = ".research/papers/cache"          # default: <state_dir>/papers/cach
 docling = ["uv", "run", "--quiet", "--no-project", "--with", "docling==2.150.0", "python", "-I"]  # default: the command that runs Python with Docling
 cards = false                       # default; `true` turns on `papers card`
 card_dir = "sources/cards"          # default: where cards are stored, one <key>.json each
-card_command = ["agy-run"]          # default: headless model runner (falls back to ~/.local/bin/agy-run; legacy alias: claude)
+card_command = ["agy"]              # default: official Antigravity CLI (falls back to ~/.local/bin/agy; legacy alias: claude)
 card_model = "gemini-4-neon"        # default: the model a card is made with
 status_depth = { read = "full" }    # note status -> registry depth; default read = "method", skimmed = "abstract"
 cite_patterns = ['\[@(?P<key>[\w.-]+)\]']    # default: the two patterns under "cite"
@@ -355,8 +355,8 @@ Cards are off by default. `[papers] cards = true` turns them on (decision record
 `papers card --key <key> [--docling] [--force] [--reply <file>]` makes the card of one entry:
 
 1. It reads the entry's first plain or layout text, or its Docling text with `--docling`, and checks the text's sha256 against the registry.
-2. It runs the headless model command once in print mode: `<[papers] card_command> -p --model <card_model> --system-prompt-file <prompt> --tools "" --setting-sources "" --strict-mcp-config --disable-slash-commands --output-format json --json-schema <schema>`. By default this invokes `agy-run` (falling back to `~/.local/bin/agy-run` if not on `PATH`) with `gemini-4-neon` (DR051). The paper text goes on standard input and is the only input besides the card prompt. The call runs in an empty directory, `<state_dir>/papers/card-cwd`, and is stopped after 20 minutes.
-3. It saves the raw reply as `<state_dir>/papers/card-replies/<key>-<time>.json`.
+2. It runs the official Antigravity CLI once in headless `stream-json` mode: `<[papers] card_command> --input-format stream-json --output-format stream-json --model <card_model> --effort low --disable-slash-commands --print-timeout 1200s --settings <settings> --json-schema <schema>`. By default this invokes `agy` (falling back to `~/.local/bin/agy` if not on `PATH`) with `gemini-4-neon` (DR051), using `agy`'s own native sign-in. The card prompt and paper text go on standard input as one `user` NDJSON event, `--settings` denies all file, URL, shell and MCP tools (`toolPermission: "strict"`), and `papers` rejects any reply that attempts a tool other than `finish`. The call runs in an empty directory, `<state_dir>/papers/card-cwd`, and is stopped after 20 minutes.
+3. It saves the raw reply as `<state_dir>/papers/card-replies/<key>-<time>.jsonl`.
 4. It checks every item and drops those that fail. The kept items, the dropped counts and the tokens are printed.
 5. It stores the card as `<card_dir>/<key>.json` through a temporary file and a rename.
 
@@ -375,9 +375,9 @@ The gate: when fewer than 80% of the written items are kept, or none were writte
 
 Running it again does nothing when the stored card has the text's sha256, the prompt's sha256 and the model. `--force` calls the model again. `--reply <file>` checks a saved reply again without a call, for example after the checks change. It prints the kept and dropped items and stores nothing, because a saved reply does not record the prompt it answered.
 
-`[papers] card_command` (default `["agy-run"]`; legacy alias `claude` is still accepted, but setting both is an error) names the command and optional leading arguments. A leading `~/` expands against `$HOME`, and when the default `agy-run` is not on `PATH`, `papers` falls back to `~/.local/bin/agy-run`. `agy-run` runs Gemini 4 Neon via Antigravity headless (`agy`) with `--no-tools` enforced by `agy-run-policy` in an empty working directory, without touching Claude or Anthropic APIs. Send published papers only.
+`[papers] card_command` (default `["agy"]`; legacy alias `claude` is still accepted, but setting both is an error) names the command and optional leading arguments. A leading `~/` expands against `$HOME`, and when the default `agy` is not on `PATH`, `papers` falls back to `~/.local/bin/agy`. Authenticate `agy` once interactively (`agy`); `papers` never reads OAuth tokens or wraps unofficial endpoints, and runs directly through official `agy` headless mode (`https://antigravity.google/docs/cli/headless`). Send published papers only.
 
-`papers card --preflight [--cap N]` makes no card. It runs `<[papers] card_command> preflight --cap N` with the card call's flags (step 2, without the paper text), in the same empty directory. The default cap is 2500. With `agy-run`, `preflight` checks that Antigravity headless (`agy`) reaches the model with `--tools ""` (mapped to `--no-tools`) and returns valid JSON matching the card schema (`--cap` is accepted for wrapper compatibility without enforcing a token ceiling). When the preflight fails or takes over 5 minutes, `papers` prints its last line of standard error and exits 2. A batch runner runs it once before its first card and stops on a nonzero exit.
+`papers card --preflight [--cap N]` makes no card. It sends a minimal canary prompt through `[papers] card_command` with the card call's exact strict `--settings`, `--json-schema`, `--disable-slash-commands`, and empty `card-cwd` directory, verifying that `agy` authenticates, reaches `<card_model>`, calls no disallowed tool, and returns valid schema JSON. If `--cap N` is given, it also fails when `usage.input_tokens` (cached tokens included) exceeds `N`. When the preflight fails or takes over 5 minutes, `papers` prints the reason and exits 2. A batch runner runs it once before its first card and stops on a nonzero exit.
 
 ### The card
 
@@ -391,7 +391,7 @@ Running it again does nothing when the stored card has the text's sha256, the pr
   "created": "2026-11-29T03:00:00Z",
   "prompt_sha256": "…",
   "checker": "claimcheck 0.10.0",
-  "usage": {"input_tokens": 24564, "output_tokens": 2107, "cost_usd": 0.0},
+  "usage": {"input_tokens": 24564, "output_tokens": 2107},
   "items": [
     {"field": "result", "value": "…", "quote": "…", "lines": [120, 122]}
   ],
