@@ -475,8 +475,8 @@ pub fn parse_reply(bytes: &[u8], model: &str) -> Result<(Vec<Written>, Usage), S
     if reply.get("is_error").and_then(Value::as_bool) == Some(true) {
         let why = reply
             .get("result")
-            .or_else(|| reply.get("error"))
             .and_then(Value::as_str)
+            .or_else(|| reply.get("error").and_then(Value::as_str))
             .unwrap_or("no reason given");
         return Err(format!("the call failed: {why}"));
     }
@@ -503,8 +503,8 @@ pub fn parse_reply(bytes: &[u8], model: &str) -> Result<(Vec<Written>, Usage), S
                 output_tokens: n(&u, "output_tokens"),
                 cost_usd: reply
                     .get("total_cost_usd")
-                    .or_else(|| reply.get("cost_usd"))
                     .and_then(Value::as_f64)
+                    .or_else(|| reply.get("cost_usd").and_then(Value::as_f64))
                     .map(round4),
             }
         }
@@ -534,11 +534,21 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
 fn on_path(program: &str) -> bool {
     let Some(paths) = std::env::var_os("PATH") else {
         return false;
     };
-    std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(program)))
+    // The child runs in the empty `card-cwd` directory, so empty or relative
+    // PATH segments cannot resolve an executable there.
+    std::env::split_paths(&paths)
+        .filter(|dir| dir.is_absolute())
+        .any(|dir| is_executable_file(&dir.join(program)))
 }
 
 /// Resolves the configured card command executable: expands a leading `~/`
@@ -546,15 +556,15 @@ fn on_path(program: &str) -> bool {
 /// back to `$HOME/.local/bin/agy-run` if present.
 fn resolve_program(program: &str) -> PathBuf {
     if let Some(rest) = program.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
+        && let Some(home) = home_dir()
     {
-        return PathBuf::from(home).join(rest);
+        return home.join(rest);
     }
     if program == crate::config::DEFAULT_CARD_COMMAND
         && !on_path(program)
-        && let Some(home) = std::env::var_os("HOME")
+        && let Some(home) = home_dir()
     {
-        let fallback = PathBuf::from(home).join(".local/bin").join(program);
+        let fallback = home.join(".local/bin").join(program);
         if is_executable_file(&fallback) {
             return fallback;
         }
@@ -565,7 +575,11 @@ fn resolve_program(program: &str) -> PathBuf {
 /// The card call's command: `config.card_command`, then `before` (such as
 /// `preflight --cap N`), then the call's flags, run in an empty directory with
 /// the card prompt as its system prompt file.
-fn command(config: &Config, before: &[String]) -> Result<(String, Command), String> {
+fn command(
+    config: &Config,
+    before: &[String],
+    timeout: Duration,
+) -> Result<(String, Command), String> {
     let [program, args @ ..] = config.card_command.as_slice() else {
         return Err(
             "[papers] card_command is empty; it names the command that runs the card model (default: agy-run)"
@@ -614,6 +628,13 @@ fn command(config: &Config, before: &[String]) -> Result<(String, Command), Stri
             REPLY_SCHEMA.trim(),
         ])
         .current_dir(&work);
+    // Align agy-run's internal timeout (default 4 minutes) with papers' timeout.
+    if resolved
+        .file_name()
+        .is_some_and(|name| name == crate::config::DEFAULT_CARD_COMMAND)
+    {
+        command.args(["--timeout", &timeout.as_millis().to_string()]);
+    }
     Ok((resolved.display().to_string(), command))
 }
 
@@ -621,7 +642,7 @@ fn command(config: &Config, before: &[String]) -> Result<(String, Command), Stri
 /// input, in an empty directory, with no tools, settings sources, MCP servers
 /// or slash commands. Gives the raw reply.
 fn call(config: &Config, text: Vec<u8>) -> Result<Vec<u8>, String> {
-    let (program, command) = command(config, &[])?;
+    let (program, command) = command(config, &[], TIMEOUT)?;
     pdf::run_with_input(&program, command, Some(text), TIMEOUT, MAX_REPLY)
 }
 
@@ -637,7 +658,7 @@ pub fn preflight(config: &Config, cap: u32) -> Result<bool, String> {
         );
     }
     let before = ["preflight".to_owned(), "--cap".to_owned(), cap.to_string()];
-    let (program, command) = command(config, &before)?;
+    let (program, command) = command(config, &before, PREFLIGHT_TIMEOUT)?;
     println!(
         "preflight: {} preflight --cap {cap} ({} with the card flags)",
         config.card_command.join(" "),
@@ -1126,8 +1147,16 @@ mod tests {
                 cost_usd: Some(0.0),
             }
         );
-        let e =
-            parse_reply(br#"{"is_error":true,"error":"timed out"}"#, "gemini-4-neon").unwrap_err();
+        let e = parse_reply(
+            br#"{"is_error":true,"result":null,"error":"timed out"}"#,
+            "gemini-4-neon",
+        )
+        .unwrap_err();
         assert!(e.contains("timed out"), "{e}");
+
+        // Null total_cost_usd must not shadow cost_usd.
+        let agy_null_total = br#"{"is_error":false,"structured_output":{"items":[{"field":"task","value":"v","quote":"q"}]},"usage":{"input_tokens":10,"output_tokens":5},"total_cost_usd":null,"cost_usd":0.0}"#;
+        let (_, usage) = parse_reply(agy_null_total, "gemini-4-neon").unwrap();
+        assert_eq!(usage.cost_usd, Some(0.0));
     }
 }

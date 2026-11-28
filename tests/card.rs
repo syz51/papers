@@ -403,7 +403,30 @@ fn default_card_command_uses_agy_run_and_falls_back_to_home_local_bin() {
     assert_eq!(card["model"], "gemini-4-neon");
     assert_eq!(card["items"].as_array().unwrap().len(), 9);
     let args = std::fs::read_to_string(local_bin.join("args")).unwrap();
-    assert!(args.lines().any(|l| l == "gemini-4-neon"), "{args}");
+    let args_vec: Vec<&str> = args.lines().collect();
+    assert!(args_vec.contains(&"gemini-4-neon"), "{args}");
+    let timeout_pos = args_vec.iter().position(|a| *a == "--timeout").unwrap();
+    assert_eq!(args_vec[timeout_pos + 1], "1200000");
+
+    // Relative/empty PATH segment pointing at a cwd executable must not shadow
+    // the $HOME/.local/bin/agy-run fallback (since card calls run in card-cwd).
+    let cwd_stub = p.dir.join("agy-run");
+    std::fs::write(&cwd_stub, "#!/bin/sh\nexit 99\n").unwrap();
+    let mut perms = std::fs::metadata(&cwd_stub).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&cwd_stub, perms).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_papers"))
+        .args(["card", "--preflight"])
+        .current_dir(&p.dir)
+        .env("HOME", &home)
+        .env("PATH", ":/usr/bin:/bin")
+        .output()
+        .expect("run papers");
+    assert!(out.status.success(), "{}", shown(&out));
+    let args = std::fs::read_to_string(local_bin.join("args")).unwrap();
+    let args_vec: Vec<&str> = args.lines().collect();
+    let timeout_pos = args_vec.iter().position(|a| *a == "--timeout").unwrap();
+    assert_eq!(args_vec[timeout_pos + 1], "300000");
 }
 
 #[cfg(unix)]
