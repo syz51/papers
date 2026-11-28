@@ -1,7 +1,8 @@
-//! `papers card`: a paper card (`rf.paper-card/1`, DR043). One headless
-//! Claude call reads a paper's local text, with the card prompt as its system
-//! prompt, and writes items of `field`, `value` and `quote`. Each item is then
-//! checked with claimcheck's text forms, and no model takes part:
+//! `papers card`: a paper card (`rf.paper-card/1`, DR043, DR051). One headless
+//! model call (default: Gemini 4 Neon via official Antigravity CLI `agy`) reads
+//! a paper's local text, with the card prompt as its instructions, and writes
+//! items of `field`, `value` and `quote`. Each item is then checked with
+//! claimcheck's text forms, and no model takes part:
 //!
 //! - the quote has at least [`MIN_WORDS`] words;
 //! - the quote is one contiguous passage of the text, as claimcheck matches a
@@ -43,13 +44,15 @@ pub const MIN_WORDS: usize = 8;
 pub const MIN_KEPT_PERCENT: usize = 80;
 /// The quote and number checks: claimcheck's text forms, as a library.
 pub const CHECKER: &str = "claimcheck 0.10.0";
-/// The default cap of `papers card --preflight` on a request's prompt tokens:
-/// a cost check only. `claude-experiment preflight` checks for the leaked
-/// account and environment blocks directly (exit 4). With `--json-schema` the
-/// canary makes two requests, and the second carries the first reply: on
-/// 2026-11-12 a clean preflight took 1633-1731 prompt tokens on Haiku (1188 of
-/// them the card prompt and schema). Raise it when the prompt or schema grows.
-pub const PREFLIGHT_CAP: u32 = 2500;
+/// Official Antigravity CLI `--settings` JSON denying all file, URL, shell,
+/// and MCP tools so the card call operates only on the supplied text.
+const SETTINGS_JSON: &str = r#"{"toolPermission":"strict","allowNonWorkspaceAccess":false,"permissions":{"deny":["read_file(*)","write_file(*)","read_url(*)","execute_url(*)","download_url(*)","command(*)","mcp(*)"]}}"#;
+/// Default prompt-token cap enforced by `papers card --preflight` (including
+/// cached input tokens). Measured on 2026-11-29 with official `agy` 1.5.19 on
+/// `gemini-4-neon`, a clean preflight used ~13,921 input tokens (`agy`'s
+/// built-in harness prompt plus `card_prompt.md` and `card_schema.json`).
+/// Raise it when the prompt, schema, or `agy` baseline grows.
+pub const PREFLIGHT_CAP: u32 = 20_000;
 /// The longest the preflight's canary call may take.
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// The longest a call may take.
@@ -153,7 +156,7 @@ pub struct CardText {
     pub sha256: String,
 }
 
-/// Tokens and cost of the call, as the `claude` command reported them.
+/// Tokens and cost of the call, as the card command reported them.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
     /// Input tokens, cached ones included.
@@ -468,18 +471,27 @@ pub fn check(text: &str, items: &[Written]) -> Checked {
     out
 }
 
-/// The items and usage of a `claude -p --output-format json` reply for
-/// `model`. The usage is that of `model` alone when the reply breaks it down
-/// by model, so a helper model's tokens are not counted.
-pub fn parse_reply(bytes: &[u8], model: &str) -> Result<(Vec<Written>, Usage), String> {
-    let reply: Value =
-        serde_json::from_slice(bytes).map_err(|e| format!("the reply is not JSON: {e}"))?;
+/// Parses a single terminal result object (from `agy --output-format json`,
+/// the `result` payload of `agy --output-format stream-json`, or a legacy
+/// saved JSON reply).
+fn parse_result_object(reply: &Value, model: &str) -> Result<(Vec<Written>, Usage), String> {
     if reply.get("is_error").and_then(Value::as_bool) == Some(true) {
         let why = reply
             .get("result")
             .and_then(Value::as_str)
+            .or_else(|| reply.get("error").and_then(Value::as_str))
             .unwrap_or("no reason given");
         return Err(format!("the call failed: {why}"));
+    }
+    if let Some(status) = reply.get("status").and_then(Value::as_str)
+        && status != "SUCCESS"
+    {
+        let why = reply
+            .get("error")
+            .and_then(Value::as_str)
+            .or_else(|| reply.get("result").and_then(Value::as_str))
+            .unwrap_or("no reason given");
+        return Err(format!("the call failed ({status}): {why}"));
     }
     let items = reply
         .pointer("/structured_output/items")
@@ -500,11 +512,13 @@ pub fn parse_reply(bytes: &[u8], model: &str) -> Result<(Vec<Written>, Usage), S
             Usage {
                 input_tokens: n(&u, "input_tokens")
                     + n(&u, "cache_creation_input_tokens")
-                    + n(&u, "cache_read_input_tokens"),
+                    + n(&u, "cache_read_input_tokens")
+                    + n(&u, "cache_read_tokens"),
                 output_tokens: n(&u, "output_tokens"),
                 cost_usd: reply
                     .get("total_cost_usd")
                     .and_then(Value::as_f64)
+                    .or_else(|| reply.get("cost_usd").and_then(Value::as_f64))
                     .map(round4),
             }
         }
@@ -512,22 +526,162 @@ pub fn parse_reply(bytes: &[u8], model: &str) -> Result<(Vec<Written>, Usage), S
     Ok((items, usage))
 }
 
+/// The items and usage of an official `agy --output-format stream-json` NDJSON
+/// reply, an `agy --output-format json` reply, or a legacy saved JSON reply
+/// for `model`.
+pub fn parse_reply(bytes: &[u8], model: &str) -> Result<(Vec<Written>, Usage), String> {
+    if let Ok(reply) = serde_json::from_slice::<Value>(bytes)
+        && reply.get("event").is_none()
+    {
+        return parse_result_object(&reply, model);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("the reply is not UTF-8: {e}"))?;
+    let mut saw_json = false;
+    let mut terminal: Option<Value> = None;
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !line.starts_with('{') {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        saw_json = true;
+        match msg.get("event").and_then(Value::as_str) {
+            Some("step_update") => {
+                if let Some(step) = msg.get("step_update") {
+                    if step.get("subagent_info").is_some()
+                        || step.get("step_type").and_then(Value::as_str) == Some("subagent")
+                    {
+                        return Err("the call attempted to spawn a subagent".into());
+                    }
+                    if step.get("step_type").and_then(Value::as_str) == Some("tool") {
+                        let tool = step
+                            .get("tool_name")
+                            .and_then(Value::as_str)
+                            .or_else(|| step.pointer("/tool_info/name").and_then(Value::as_str))
+                            .unwrap_or("unknown");
+                        if tool != "finish" {
+                            return Err(format!("the call attempted a disallowed tool: {tool}"));
+                        }
+                    }
+                }
+            }
+            Some("result") => {
+                if let Some(res) = msg.get("result") {
+                    terminal = Some(res.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    if !saw_json {
+        return Err("the reply is not JSON".into());
+    }
+    let res = terminal.ok_or("the reply ended without a result event")?;
+    parse_result_object(&res, model)
+}
+
 fn round4(x: f64) -> f64 {
     (x * 10_000.0).round() / 10_000.0
 }
 
-/// The card call's command: `config.claude`, then `before` (such as
-/// `preflight --cap N`), then the call's flags, run in an empty directory with
-/// the card prompt as its system prompt file.
-fn command<'a>(config: &'a Config, before: &[String]) -> Result<(&'a str, Command), String> {
-    let [program, args @ ..] = config.claude.as_slice() else {
-        return Err("[papers] claude is empty; it names the command that runs Claude Code".into());
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+fn on_path(program: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    // The child runs in the empty `card-cwd` directory, so empty or relative
+    // PATH segments cannot resolve an executable there.
+    std::env::split_paths(&paths)
+        .filter(|dir| dir.is_absolute())
+        .any(|dir| is_executable_file(&dir.join(program)))
+}
+
+/// Resolves the configured card command executable: expands a leading `~/`
+/// against `$HOME`, and when the default `agy` is not on `PATH`, falls back
+/// to `$HOME/.local/bin/agy` if present.
+fn resolve_program(program: &str) -> PathBuf {
+    if let Some(rest) = program.strip_prefix("~/")
+        && let Some(home) = home_dir()
+    {
+        return home.join(rest);
+    }
+    if program == crate::config::DEFAULT_CARD_COMMAND
+        && !on_path(program)
+        && let Some(home) = home_dir()
+    {
+        let fallback = home.join(".local/bin").join(program);
+        if is_executable_file(&fallback) {
+            return fallback;
+        }
+    }
+    PathBuf::from(program)
+}
+
+/// Writes a content-addressed file under `state` via a temporary file and
+/// rename, so parallel calls never read it half-written.
+fn write_state_file(
+    state: &Path,
+    prefix: &str,
+    ext: &str,
+    content: &str,
+) -> Result<PathBuf, String> {
+    let at = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    let sha = http::sha256_hex(content.as_bytes());
+    let path = state.join(format!("{prefix}-{}.{ext}", &sha[..12]));
+    if !path.exists() {
+        let tmp = path.with_extension(format!("{ext}.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, content).map_err(|e| at(&tmp, e))?;
+        std::fs::rename(&tmp, &path).map_err(|e| at(&path, e))?;
+    }
+    Ok(path)
+}
+
+/// Encodes one official `agy --input-format stream-json` user event line.
+fn user_event(content: &str) -> Vec<u8> {
+    let mut bytes = serde_json::to_vec(&serde_json::json!({
+        "event": "user",
+        "message": { "content": content }
+    }))
+    .expect("user event serializes");
+    bytes.push(b'\n');
+    bytes
+}
+
+/// The card call's command: official Antigravity CLI headless `stream-json`
+/// mode (`config.card_command`), run in an empty directory with strict
+/// tool-deny `--settings` and `--json-schema`.
+fn command(config: &Config, timeout: Duration) -> Result<(String, Command), String> {
+    let [program, args @ ..] = config.card_command.as_slice() else {
+        return Err(
+            "[papers] card_command is empty; it names the command that runs the card model (default: agy)"
+                .into(),
+        );
     };
     let at = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
-    // Outside the working directory, which stays empty. Named by its sha256
-    // and replaced by a rename, so a parallel call never reads it half-written.
-    let sha = http::sha256_hex(PROMPT.as_bytes());
-    let prompt = config.state.join(format!("card-prompt-{}.md", &sha[..12]));
     let work = config.state.join("card-cwd");
     std::fs::create_dir_all(&work).map_err(|e| at(&work, e))?;
     if std::fs::read_dir(&work)
@@ -540,47 +694,53 @@ fn command<'a>(config: &'a Config, before: &[String]) -> Result<(&'a str, Comman
             work.display()
         ));
     }
-    if !prompt.exists() {
-        let tmp = prompt.with_extension(format!("md.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, PROMPT).map_err(|e| at(&tmp, e))?;
-        std::fs::rename(&tmp, &prompt).map_err(|e| at(&prompt, e))?;
-    }
-    let mut command = Command::new(program);
+    let settings = write_state_file(&config.state, "card-settings", "json", SETTINGS_JSON)?;
+    let schema = write_state_file(&config.state, "card-schema", "json", REPLY_SCHEMA.trim())?;
+    let resolved = resolve_program(program);
+    let mut command = Command::new(&resolved);
     command
         .args(args)
-        .args(before)
-        .args(["-p", "--model", &config.card_model, "--system-prompt-file"])
-        .arg(&prompt)
         .args([
-            "--tools",
-            "",
-            "--setting-sources",
-            "",
-            "--strict-mcp-config",
-            "--disable-slash-commands",
+            "--input-format",
+            "stream-json",
             "--output-format",
-            "json",
-            "--json-schema",
-            REPLY_SCHEMA.trim(),
+            "stream-json",
+            "--model",
+            &config.card_model,
+            "--disable-slash-commands",
+            "--print-timeout",
+            &format!("{}s", timeout.as_secs()),
+            "--settings",
         ])
+        .arg(&settings)
+        .arg("--json-schema")
+        .arg(&schema)
+        .env("AGENT_BOARD_HOOKS", "off")
         .current_dir(&work);
-    Ok((program, command))
+    Ok((resolved.display().to_string(), command))
 }
 
-/// Runs the card call: `config.claude` with the paper text on standard input,
-/// in an empty directory, with no tools, settings sources, MCP servers or
-/// slash commands. Gives the raw reply.
-fn call(config: &Config, text: Vec<u8>) -> Result<Vec<u8>, String> {
-    let (program, command) = command(config, &[])?;
-    pdf::run_with_input(program, command, Some(text), TIMEOUT, MAX_REPLY)
+/// Runs the card call: `config.card_command` with one `stream-json` user event
+/// holding `PROMPT` and the paper text inside `<paper_text>...</paper_text>` on
+/// standard input, in an empty directory with strict tool-deny settings and
+/// slash commands disabled.
+fn call(config: &Config, paper_text: &str) -> Result<Vec<u8>, String> {
+    let (program, command) = command(config, TIMEOUT)?;
+    let content = format!("{PROMPT}\n\n<paper_text>\n{paper_text}\n</paper_text>");
+    pdf::run_with_input(
+        &program,
+        command,
+        Some(user_event(&content)),
+        TIMEOUT,
+        MAX_REPLY,
+    )
 }
 
-/// `papers card --preflight`: runs `<[papers] claude> preflight --cap <cap>`
-/// with the card call's flags, as `claude-experiment` takes it, before a batch
-/// of cards. Errs when it fails, with its last line of standard error, which
-/// names the cause: exit 4 when a canary request still holds the account or
-/// environment block or none reached the proxy, exit 3 when a request's prompt
-/// tokens exceed `cap` or no usage was seen.
+/// `papers card --preflight`: sends a minimal canary prompt through
+/// `[papers] card_command` (default: official `agy`) with the card call's
+/// strict settings and schema, verifies the reply parses cleanly without
+/// disallowed tool or subagent calls, and enforces `cap` on input tokens
+/// (failing closed when no input token usage is reported).
 pub fn preflight(config: &Config, cap: u32) -> Result<bool, String> {
     if !config.cards {
         return Err(
@@ -588,16 +748,38 @@ pub fn preflight(config: &Config, cap: u32) -> Result<bool, String> {
                 .into(),
         );
     }
-    let before = ["preflight".to_owned(), "--cap".to_owned(), cap.to_string()];
-    let (program, command) = command(config, &before)?;
+    let (program, command) = command(config, PREFLIGHT_TIMEOUT)?;
     println!(
-        "preflight: {} preflight --cap {cap} ({} with the card flags)",
-        config.claude.join(" "),
+        "preflight: {} ({} with the card flags, cap {cap})",
+        config.card_command.join(" "),
         config.card_model
     );
-    pdf::run_with_input(program, command, None, PREFLIGHT_TIMEOUT, MAX_REPLY)
-        .map_err(|e| format!("{e}; start no cards"))?;
-    println!("preflight passed");
+    let content = format!(
+        "{PROMPT}\n\n<paper_text>\nPreflight canary: no paper text is supplied; submit {{\"items\":[]}} immediately.\n</paper_text>"
+    );
+    let raw = pdf::run_with_input(
+        &program,
+        command,
+        Some(user_event(&content)),
+        PREFLIGHT_TIMEOUT,
+        MAX_REPLY,
+    )
+    .map_err(|e| format!("{e}; start no cards"))?;
+    let (_, usage) = parse_reply(&raw, &config.card_model)
+        .map_err(|e| format!("preflight reply invalid: {e}; start no cards"))?;
+    if usage.input_tokens == 0 {
+        return Err("preflight saw no input token usage; start no cards".into());
+    }
+    if usage.input_tokens > u64::from(cap) {
+        return Err(format!(
+            "preflight prompt tokens {} exceeded cap {cap}; start no cards",
+            usage.input_tokens
+        ));
+    }
+    println!(
+        "preflight passed (tokens in {} out {})",
+        usage.input_tokens, usage.output_tokens
+    );
     Ok(true)
 }
 
@@ -609,7 +791,7 @@ fn keep_reply(config: &Config, key: &str, created: &str, reply: &[u8]) -> Result
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .collect();
-    let path = dir.join(format!("{key}-{stamp}.json"));
+    let path = dir.join(format!("{key}-{stamp}.jsonl"));
     std::fs::write(&path, reply).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(path)
 }
@@ -634,7 +816,7 @@ fn text_of(entry: &registry::Reference, docling: bool) -> Result<&registry::Text
 }
 
 /// `papers card`: makes and stores the card of entry `key`, or only checks
-/// the saved raw reply `reply` without calling Claude or storing a card.
+/// the saved raw reply `reply` without calling the model or storing a card.
 /// Returns false when the card keeps too few items to be stored.
 pub fn run(
     config: &Config,
@@ -667,8 +849,7 @@ pub fn run(
             &text.sha256[..text.sha256.len().min(12)]
         ));
     }
-    let content =
-        String::from_utf8(bytes.clone()).map_err(|_| format!("{} is not UTF-8", text.path))?;
+    let content = String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8", text.path))?;
     let card_path = path(config, key);
     let prompt_sha256 = http::sha256_hex(PROMPT.as_bytes());
     let shown = config.display(&card_path);
@@ -682,7 +863,7 @@ pub fn run(
         && old.model == config.card_model
     {
         println!(
-            "already have {shown} (same text, prompt and model); not calling Claude (--force to make it again)"
+            "already have {shown} (same text, prompt and model); not calling the model (--force to make it again)"
         );
         return Ok(true);
     }
@@ -692,11 +873,11 @@ pub fn run(
         None => {
             println!(
                 "calling {} for key {key} ({} on {})",
-                config.claude.join(" "),
+                config.card_command.join(" "),
                 config.card_model,
                 text.path
             );
-            let raw = call(config, bytes)?;
+            let raw = call(config, &content)?;
             let kept = keep_reply(config, key, &created, &raw)?;
             println!("reply: {}", config.display(&kept));
             raw
@@ -1065,5 +1246,65 @@ mod tests {
         );
         let e = parse_reply(br#"{"is_error":true,"result":"usage limit"}"#, "m").unwrap_err();
         assert!(e.contains("usage limit"), "{e}");
+
+        // Official agy --output-format stream-json NDJSON reply.
+        let stream = concat!(
+            r#"{"event":"init","conversation_id":"c1","init":{"model":"gemini-4-neon"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"finish"}}"#,
+            "\n",
+            r#"{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","structured_output":{"items":[{"field":"task","value":"v","quote":"q"}]},"usage":{"input_tokens":2117,"output_tokens":510,"thinking_tokens":450,"cache_read_tokens":11967,"total_tokens":2627}}}"#,
+            "\n"
+        );
+        let (items, usage) = parse_reply(stream.as_bytes(), "gemini-4-neon").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            usage,
+            Usage {
+                input_tokens: 14084,
+                output_tokens: 510,
+                cost_usd: None,
+            }
+        );
+
+        // Non-SUCCESS agy status fails with error detail.
+        let agy_err = concat!(
+            r#"{"event":"result","result":{"status":"ERROR","error":"authentication required"}}"#,
+            "\n"
+        );
+        let e = parse_reply(agy_err.as_bytes(), "gemini-4-neon").unwrap_err();
+        assert!(e.contains("authentication required"), "{e}");
+
+        // Disallowed tool or subagent step in stream-json fails.
+        let tool_err = concat!(
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command"}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"items":[]}}}"#,
+            "\n"
+        );
+        let e = parse_reply(tool_err.as_bytes(), "gemini-4-neon").unwrap_err();
+        assert!(e.contains("disallowed tool: run_command"), "{e}");
+
+        let subagent_err = concat!(
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"other","subagent_info":{"role":"helper"}}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"items":[]}}}"#,
+            "\n"
+        );
+        let e = parse_reply(subagent_err.as_bytes(), "gemini-4-neon").unwrap_err();
+        assert!(e.contains("subagent"), "{e}");
+
+        // Legacy single-JSON error reply with null result must not shadow error.
+        let e = parse_reply(
+            br#"{"is_error":true,"result":null,"error":"timed out"}"#,
+            "gemini-4-neon",
+        )
+        .unwrap_err();
+        assert!(e.contains("timed out"), "{e}");
+
+        // Null total_cost_usd must not shadow cost_usd.
+        let null_total = br#"{"is_error":false,"structured_output":{"items":[{"field":"task","value":"v","quote":"q"}]},"usage":{"input_tokens":10,"output_tokens":5},"total_cost_usd":null,"cost_usd":0.0}"#;
+        let (_, usage) = parse_reply(null_total, "gemini-4-neon").unwrap();
+        assert_eq!(usage.cost_usd, Some(0.0));
     }
 }

@@ -56,7 +56,7 @@ This needs Rust 1.99 or newer (edition 2024). `papers read` can retry a page tha
 | `registry attach` | Record a text file already in the project in an entry's `texts`, with its sha256, and update its manifest | `papers registry attach --key 12 --text sources/text/12.txt --origin <url> --extraction layout` |
 | `registry record-pdfs` | Record `pdf_sha256` for texts saved before `read` recorded it, when the saved PDF reproduces the text; no network request | `papers registry record-pdfs --dry-run` |
 | `registry abstracts` | Fill the `abstract` field of entries that have none, from arXiv and OpenAlex by id; no PDF download | `papers registry abstracts --dry-run` |
-| `card` | Make a paper card (`rf.paper-card/1`) from an entry's local text with one Claude call; keep only items whose quotes check. Off unless `[papers] cards = true` | `papers card --key 12` |
+| `card` | Make a paper card (`rf.paper-card/1`) from an entry's local text with one headless model call (default: Gemini 4 Neon via official Antigravity CLI `agy`); keep only items whose quotes check. Off unless `[papers] cards = true` | `papers card --key 12` |
 | `structure` | Write the `rf.paper-structure/1` sidecar of texts: pages, section spans, the reference list, the registry entries it cites and Markdown tables | `papers structure --all` |
 | `verify` | Compare registry entries (or notes) with arXiv, Crossref, OpenAlex | `papers verify --keys 12,40 --format jsonl` |
 | `read` | Download an open-access PDF and extract its text (plain or layout), with a sha256 manifest; or convert the saved PDF with Docling as a second text | `papers read --key 12 --record --extraction layout` |
@@ -120,8 +120,8 @@ cache_dir = ".research/papers/cache"          # default: <state_dir>/papers/cach
 docling = ["uv", "run", "--quiet", "--no-project", "--with", "docling==2.150.0", "python", "-I"]  # default: the command that runs Python with Docling
 cards = false                       # default; `true` turns on `papers card`
 card_dir = "sources/cards"          # default: where cards are stored, one <key>.json each
-claude = ["claude"]                 # default: the command that runs Claude Code; use claude-experiment (see "Paper cards")
-card_model = "claude-haiku-5-5"    # default: the model a card is made with
+card_command = ["agy"]              # default: official Antigravity CLI (falls back to ~/.local/bin/agy; legacy alias: claude)
+card_model = "gemini-4-neon"        # default: the model a card is made with
 status_depth = { read = "full" }    # note status -> registry depth; default read = "method", skimmed = "abstract"
 cite_patterns = ['\[@(?P<key>[\w.-]+)\]']    # default: the two patterns under "cite"
 cite_replace = "[{n}]"              # default
@@ -355,8 +355,8 @@ Cards are off by default. `[papers] cards = true` turns them on (decision record
 `papers card --key <key> [--docling] [--force] [--reply <file>]` makes the card of one entry:
 
 1. It reads the entry's first plain or layout text, or its Docling text with `--docling`, and checks the text's sha256 against the registry.
-2. It runs Claude Code once, in print mode: `<[papers] claude> -p --model <card_model> --system-prompt-file <prompt> --tools "" --setting-sources "" --strict-mcp-config --disable-slash-commands --output-format json --json-schema <schema>`. The paper text goes on standard input and is the only input besides the card prompt. The call runs in an empty directory, `<state_dir>/papers/card-cwd`, and is stopped after 20 minutes.
-3. It saves the raw reply as `<state_dir>/papers/card-replies/<key>-<time>.json`.
+2. It runs the official Antigravity CLI once in headless `stream-json` mode: `<[papers] card_command> --input-format stream-json --output-format stream-json --model <card_model> --disable-slash-commands --print-timeout 1200s --settings <settings> --json-schema <schema>`. By default this invokes `agy` (falling back to `~/.local/bin/agy` if not on `PATH`) with `gemini-4-neon` (DR051), using `agy`'s own native sign-in. The card prompt and the paper text inside `<paper_text>...</paper_text>` go on standard input as one `user` NDJSON event, `--settings` denies all file, URL, shell and MCP tools (`toolPermission: "strict"`), and `papers` rejects any reply that attempts a subagent or a tool other than `finish`. The call runs in an empty directory, `<state_dir>/papers/card-cwd`, and is stopped after 20 minutes.
+3. It saves the raw reply as `<state_dir>/papers/card-replies/<key>-<time>.jsonl`.
 4. It checks every item and drops those that fail. The kept items, the dropped counts and the tokens are printed.
 5. It stores the card as `<card_dir>/<key>.json` through a temporary file and a rename.
 
@@ -373,11 +373,11 @@ The gate: when fewer than 80% of the written items are kept, or none were writte
 - When quotes not found in the text are fewer than the other drops (numbers not in the quote, short quotes, unknown fields), the reply is at fault, not the text. The message gives the counts. Try `papers card --key <key> --force` (with `--docling` for a card from the Docling text).
 - Otherwise the text is named as a suspected text-extraction fault (such as mixed PDF columns). Try the Docling text: `papers read --key <key> --extraction docling --record`, then `papers card --key <key> --docling`. When the card was already made from the Docling text, the message asks you to check that its PDF is the paper instead.
 
-Running it again does nothing when the stored card has the text's sha256, the prompt's sha256 and the model. `--force` calls Claude again. `--reply <file>` checks a saved reply again without a call, for example after the checks change. It prints the kept and dropped items and stores nothing, because a saved reply does not record the prompt it answered.
+Running it again does nothing when the stored card has the text's sha256, the prompt's sha256 and the model. `--force` calls the model again. `--reply <file>` checks a saved reply again without a call, for example after the checks change. It prints the kept and dropped items and stores nothing, because a saved reply does not record the prompt it answered.
 
-`[papers] claude` names the command, so a wrapper can stand in for `claude`. Plain `claude` is not enough: Claude Code 2.1.322 adds the account's email, the working directory, the platform and the date to every request. Use `claude-experiment` (dotfiles, `~/.claude/bin/claude-experiment`), which removes them and refuses a request that still holds them; then only the paper text and the prompt go to the model. Send published papers only.
+`[papers] card_command` (default `["agy"]`; legacy alias `claude` is still accepted, but setting both is an error) names the command and optional leading arguments. A leading `~/` expands against `$HOME`, and when the default `agy` is not on `PATH`, `papers` falls back to `~/.local/bin/agy`. Authenticate `agy` once interactively (`agy`); `papers` never reads OAuth tokens or wraps unofficial endpoints, and runs directly through official `agy` headless mode (`https://antigravity.google/docs/cli/headless`). Send published papers only.
 
-`papers card --preflight [--cap N]` makes no card. It runs `<[papers] claude> preflight --cap N` with the card call's flags (step 2, without the paper text), in the same empty directory. `claude-experiment preflight` sends a fixed canary. It exits 4 when a canary request still holds the account email or `# Environment` block, whatever the prompt size, or when no request reached its proxy: the leak check is this direct check. It exits 3 when a request's prompt tokens exceed the cap, which is a cost check only, or when it saw no token usage. Its last line of standard error names the cause. The default cap is 2500. With `--json-schema` the canary makes two requests, and the second carries the first reply: on 2026-11-12 a clean preflight took 1633-1731 prompt tokens on Haiku, 1188 of them the card prompt and schema. When the preflight fails or takes over 5 minutes, `papers` prints its last line of standard error, such as its token report, and exits 2. A batch runner runs it once before its first card and stops on a nonzero exit.
+`papers card --preflight [--cap N]` makes no card. It sends a minimal canary prompt through `[papers] card_command` with the card call's exact strict `--settings`, `--json-schema`, `--disable-slash-commands`, and empty `card-cwd` directory, verifying that `agy` authenticates, reaches `<card_model>`, calls no disallowed tool or subagent, reports nonzero input token usage, and returns valid schema JSON within the prompt-token cap (default 20000; on 2026-11-29 a clean `agy` 1.5.19 preflight on `gemini-4-neon` used ~13,921 input tokens). When the preflight fails or takes over 5 minutes, `papers` prints the reason and exits 2. A batch runner runs it once before its first card and stops on a nonzero exit.
 
 ### The card
 
@@ -387,11 +387,11 @@ Running it again does nothing when the stored card has the text's sha256, the pr
   "key": "87",
   "class": "generated",
   "text": {"path": "sources/text/87.txt", "sha256": "…"},
-  "model": "claude-haiku-5-5",
-  "created": "2026-11-12T03:00:00Z",
+  "model": "gemini-4-neon",
+  "created": "2026-11-29T03:00:00Z",
   "prompt_sha256": "…",
   "checker": "claimcheck 0.10.0",
-  "usage": {"input_tokens": 24564, "output_tokens": 2107, "cost_usd": 0.1052},
+  "usage": {"input_tokens": 24564, "output_tokens": 2107},
   "items": [
     {"field": "result", "value": "…", "quote": "…", "lines": [120, 122]}
   ],

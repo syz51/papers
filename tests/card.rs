@@ -1,5 +1,5 @@
-//! `papers card` with a stand-in for Claude Code: the switch, the call, the
-//! checks, the gate, the stored card and its stale report.
+//! `papers card` with a stand-in for official `agy`: the switch, the call,
+//! the checks, the gate, the stored card and its stale report.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -8,16 +8,17 @@ use sha2::{Digest, Sha256};
 
 const TEXT: &str = "A Synthetic Title\n\nAbstract\nWe train a parser on the Penn Treebank and reach an F1\nof 92.4 on section 23, which beats the baseline by 1.2 points.\nThe method fails on long sentences with more than forty words.\n";
 
-/// Stands in for `claude`: records its arguments, working directory and
-/// standard input, then prints `reply.json` and exits with the code in
+/// Stands in for `agy`: records its arguments, working directory and
+/// standard input, then prints `reply.jsonl` and exits with the code in
 /// `exit-code`, else 0.
-const STUB: &str = r#"dir=$(dirname "$0")
+const STUB: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
 for a in "$@"; do printf '%s\n' "$a"; done > "$dir/args"
 pwd > "$dir/cwd"
 ls -A | wc -l | tr -d ' ' > "$dir/cwd-entries"
 cat > "$dir/stdin"
 echo call >> "$dir/calls"
-cat "$dir/reply.json" 2>/dev/null
+cat "$dir/reply.jsonl" 2>/dev/null
 exit "$(cat "$dir/exit-code" 2>/dev/null || echo 0)"
 "#;
 
@@ -37,12 +38,12 @@ fn project(name: &str, cards: bool) -> Project {
     let dir = std::env::temp_dir().join(format!("papers-card-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("sources/text")).unwrap();
-    std::fs::write(dir.join("claude.sh"), STUB).unwrap();
+    std::fs::write(dir.join("agy.sh"), STUB).unwrap();
     std::fs::write(
         dir.join("research.toml"),
         format!(
-            "[papers]\nregistry = \"refs.jsonl\"\ncards = {cards}\nclaude = [\"sh\", \"{}\"]\n",
-            dir.join("claude.sh").display()
+            "[papers]\nregistry = \"refs.jsonl\"\ncards = {cards}\ncard_command = [\"sh\", \"{}\"]\n",
+            dir.join("agy.sh").display()
         ),
     )
     .unwrap();
@@ -61,9 +62,10 @@ fn project(name: &str, cards: bool) -> Project {
     Project { dir }
 }
 
-/// A reply with `good` items whose quotes are found and whose numbers are in
-/// them, one item with a number absent from its quote, and `bad` items whose
-/// quotes are not in the text.
+/// An official `agy --output-format stream-json` NDJSON reply with `good`
+/// items whose quotes are found and whose numbers are in them, one item with a
+/// number absent from its quote, and `bad` items whose quotes are not in the
+/// text.
 fn reply(good: usize, bad: usize) -> String {
     let mut items = Vec::new();
     for _ in 0..good {
@@ -73,14 +75,53 @@ fn reply(good: usize, bad: usize) -> String {
     for _ in 0..bad {
         items.push(serde_json::json!({"field":"limit","value":"It fails on long texts.","quote":"The method fails on very long documents and on sentences alike"}));
     }
-    serde_json::json!({
-        "type": "result", "is_error": false, "result": "",
-        "structured_output": {"items": items},
-        "total_cost_usd": 0.2,
-        "usage": {"input_tokens": 1, "output_tokens": 1},
-        "modelUsage": {"claude-haiku-5-5": {"inputTokens": 10, "cacheCreationInputTokens": 100, "cacheReadInputTokens": 1000, "outputTokens": 500, "costUSD": 0.11}}
-    })
-    .to_string()
+    let init = serde_json::json!({
+        "event": "init",
+        "conversation_id": "conv-1",
+        "init": {"model": "gemini-4-neon", "permission_mode": "strict"}
+    });
+    let finish = serde_json::json!({
+        "event": "step_update",
+        "step_update": {"conversation_id": "conv-1", "step_index": 1, "state": "DONE", "step_type": "finish"}
+    });
+    let result = serde_json::json!({
+        "event": "result",
+        "result": {
+            "conversation_id": "conv-1",
+            "status": "SUCCESS",
+            "response": serde_json::json!({"items": items}).to_string(),
+            "duration_seconds": 1.2,
+            "num_turns": 1,
+            "structured_output": {"items": items},
+            "usage": {
+                "input_tokens": 110,
+                "output_tokens": 500,
+                "thinking_tokens": 64,
+                "cache_read_tokens": 1000,
+                "total_tokens": 610
+            }
+        }
+    });
+    format!("{init}\n{finish}\n{result}\n")
+}
+
+fn preflight_reply(input_tokens: u64, cache_read_tokens: u64) -> String {
+    let result = serde_json::json!({
+        "event": "result",
+        "result": {
+            "conversation_id": "conv-pf",
+            "status": "SUCCESS",
+            "response": "{\"items\":[]}",
+            "num_turns": 1,
+            "structured_output": {"items": []},
+            "usage": {
+                "input_tokens": input_tokens,
+                "output_tokens": 12,
+                "cache_read_tokens": cache_read_tokens
+            }
+        }
+    });
+    format!("{result}\n")
 }
 
 impl Project {
@@ -118,7 +159,7 @@ fn shown(out: &Output) -> String {
 #[test]
 fn cards_are_off_unless_switched_on() {
     let p = project("off", false);
-    std::fs::write(p.dir.join("reply.json"), reply(9, 0)).unwrap();
+    std::fs::write(p.dir.join("reply.jsonl"), reply(9, 0)).unwrap();
     let out = p.papers(&["card", "--key", "4"]);
     assert_eq!(out.status.code(), Some(2), "{}", shown(&out));
     assert!(shown(&out).contains("cards = true"), "{}", shown(&out));
@@ -129,30 +170,48 @@ fn cards_are_off_unless_switched_on() {
 #[test]
 fn a_card_keeps_checked_items_and_counts_the_dropped() {
     let p = project("card", true);
-    std::fs::write(p.dir.join("reply.json"), reply(9, 0)).unwrap();
+    std::fs::write(p.dir.join("reply.jsonl"), reply(9, 0)).unwrap();
     let out = p.papers(&["card", "--key", "4"]);
     assert!(out.status.success(), "{}", shown(&out));
     assert_eq!(p.calls(), 1);
 
-    // The call: the text on standard input, the prompt as the system prompt,
-    // no tools or settings, in an empty directory.
-    assert_eq!(p.read("stdin").unwrap(), TEXT);
+    // The call: one official `agy` stream-json user event holding the prompt
+    // and paper text on stdin, strict tool-deny settings, in an empty dir.
+    let stdin_line = p.read("stdin").unwrap();
+    let stdin_json: serde_json::Value = serde_json::from_str(stdin_line.trim()).unwrap();
+    assert_eq!(stdin_json["event"], "user");
+    let content = stdin_json["message"]["content"].as_str().unwrap();
+    assert!(content.contains("Every number in the value must also appear in the quote"));
+    assert!(content.contains("<paper_text>"));
+    assert!(content.contains(TEXT));
+
     let args = p.read("args").unwrap();
     let args: Vec<&str> = args.lines().collect();
-    for want in [
-        "-p",
-        "--strict-mcp-config",
-        "--disable-slash-commands",
-        "claude-haiku-5-5",
-    ] {
+    for want in ["--disable-slash-commands", "gemini-4-neon"] {
         assert!(args.contains(&want), "{want} missing from {args:?}");
     }
+    assert!(
+        !args.contains(&"--effort"),
+        "should not override effort: {args:?}"
+    );
     let after = |flag: &str| args[args.iter().position(|a| *a == flag).unwrap() + 1];
-    assert_eq!(after("--tools"), "");
-    assert_eq!(after("--setting-sources"), "");
-    assert_eq!(after("--output-format"), "json");
-    let prompt = std::fs::read_to_string(after("--system-prompt-file")).unwrap();
-    assert!(prompt.contains("Every number in the value must also appear in the quote"));
+    assert_eq!(after("--input-format"), "stream-json");
+    assert_eq!(after("--output-format"), "stream-json");
+    assert_eq!(after("--print-timeout"), "1200s");
+    let settings: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(after("--settings")).unwrap()).unwrap();
+    assert_eq!(settings["toolPermission"], "strict");
+    assert_eq!(settings["allowNonWorkspaceAccess"], false);
+    assert!(
+        settings["permissions"]["deny"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "command(*)")
+    );
+    let schema: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(after("--json-schema")).unwrap()).unwrap();
+    assert_eq!(schema["required"], serde_json::json!(["items"]));
     assert_eq!(p.read("cwd-entries").unwrap().trim(), "0");
     assert!(
         p.read("cwd")
@@ -168,10 +227,11 @@ fn a_card_keeps_checked_items_and_counts_the_dropped() {
     assert_eq!(card["class"], "generated");
     assert_eq!(card["text"]["path"], "sources/text/4.txt");
     assert_eq!(card["text"]["sha256"], sha256(TEXT.as_bytes()));
-    assert_eq!(card["model"], "claude-haiku-5-5");
+    assert_eq!(card["model"], "gemini-4-neon");
     assert_eq!(card["checker"], "claimcheck 0.10.0");
     assert_eq!(card["usage"]["input_tokens"], 1110);
     assert_eq!(card["usage"]["output_tokens"], 500);
+    assert!(card["usage"].get("cost_usd").is_none());
     assert_eq!(card["written"], 10);
     assert_eq!(card["dropped"], 1);
     assert_eq!(card["dropped_by"]["number"], 1);
@@ -209,7 +269,7 @@ fn a_card_keeps_checked_items_and_counts_the_dropped() {
 fn a_card_that_keeps_under_eighty_percent_is_not_stored() {
     let p = project("gate", true);
     // 7 found, 1 with a number absent from its quote, 2 not found: 70% kept.
-    std::fs::write(p.dir.join("reply.json"), reply(7, 2)).unwrap();
+    std::fs::write(p.dir.join("reply.jsonl"), reply(7, 2)).unwrap();
     let out = p.papers(&["card", "--key", "4"]);
     assert_eq!(out.status.code(), Some(1), "{}", shown(&out));
     let text = shown(&out);
@@ -232,7 +292,7 @@ fn a_card_that_keeps_under_eighty_percent_is_not_stored() {
 #[test]
 fn registry_check_reports_a_stale_card() {
     let p = project("stale", true);
-    std::fs::write(p.dir.join("reply.json"), reply(9, 0)).unwrap();
+    std::fs::write(p.dir.join("reply.jsonl"), reply(9, 0)).unwrap();
     let out = p.papers(&["card", "--key", "4"]);
     assert!(out.status.success(), "{}", shown(&out));
     let stale = || {
@@ -257,7 +317,7 @@ fn registry_check_reports_a_stale_card() {
 #[test]
 fn a_stale_docling_card_is_made_again_from_the_docling_text() {
     let p = project("stale-docling", true);
-    std::fs::write(p.dir.join("reply.json"), reply(9, 0)).unwrap();
+    std::fs::write(p.dir.join("reply.jsonl"), reply(9, 0)).unwrap();
     std::fs::write(p.dir.join("sources/text/4.docling.md"), TEXT).unwrap();
     let refs = p.read("refs.jsonl").unwrap();
     let docling = format!(
@@ -290,51 +350,71 @@ fn a_stale_docling_card_is_made_again_from_the_docling_text() {
 }
 
 #[test]
-fn preflight_runs_the_card_flags_through_the_command_and_fails_on_its_exit() {
+fn preflight_runs_the_card_flags_through_the_command_and_checks_cap_and_exit() {
     let p = project("preflight", true);
+    std::fs::write(p.dir.join("reply.jsonl"), preflight_reply(500, 1000)).unwrap();
     let out = p.papers(&["card", "--preflight"]);
     assert_eq!(out.status.code(), Some(0), "{}", shown(&out));
-    assert!(shown(&out).contains("preflight passed"), "{}", shown(&out));
+    assert!(
+        shown(&out).contains("preflight passed (tokens in 1500 out 12)"),
+        "{}",
+        shown(&out)
+    );
     let args: Vec<String> = p.read("args").unwrap().lines().map(String::from).collect();
-    assert_eq!(args[..5], ["preflight", "--cap", "2500", "-p", "--model"]);
-    let prompt = &args[args
-        .iter()
-        .position(|a| a == "--system-prompt-file")
-        .unwrap()
-        + 1];
-    assert!(prompt.contains("card-prompt-"), "{prompt}");
-    for flag in [
-        "--strict-mcp-config",
-        "--disable-slash-commands",
-        "--json-schema",
-    ] {
-        assert!(args.iter().any(|a| a == flag), "{flag} missing: {args:?}");
-    }
+    let after = |flag: &str| args[args.iter().position(|a| a == flag).unwrap() + 1].as_str();
+    assert_eq!(after("--input-format"), "stream-json");
+    assert_eq!(after("--output-format"), "stream-json");
+    assert_eq!(after("--model"), "gemini-4-neon");
+    assert_eq!(after("--print-timeout"), "300s");
+    assert!(after("--settings").contains("card-settings-"));
+    assert!(after("--json-schema").contains("card-schema-"));
     assert!(p.read("cwd").unwrap().trim().ends_with("card-cwd"));
     assert_eq!(p.read("cwd-entries").unwrap().trim(), "0");
-    assert_eq!(
-        p.read("stdin").unwrap(),
-        "",
-        "the preflight sends its own canary"
+    let stdin_json: serde_json::Value =
+        serde_json::from_str(p.read("stdin").unwrap().trim()).unwrap();
+    assert!(
+        stdin_json["message"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Preflight canary")
     );
     assert!(p.read("sources/cards/4.json").is_none());
 
-    std::fs::write(p.dir.join("exit-code"), "3").unwrap();
-    let out = p.papers(&["card", "--preflight", "--cap", "777"]);
+    // Default cap (20000) fails preflight when input_tokens exceed it.
+    std::fs::write(p.dir.join("reply.jsonl"), preflight_reply(10_000, 15_000)).unwrap();
+    let out = p.papers(&["card", "--preflight"]);
     assert_eq!(out.status.code(), Some(2), "{}", shown(&out));
-    assert!(shown(&out).contains("exit status: 3"), "{}", shown(&out));
+    assert!(
+        shown(&out).contains("exceeded cap 20000"),
+        "{}",
+        shown(&out)
+    );
     assert!(shown(&out).contains("start no cards"), "{}", shown(&out));
-    assert_eq!(p.read("args").unwrap().lines().nth(2), Some("777"));
 
-    // claude-experiment exits 4 when a canary request still holds the
-    // account or environment block; the default cap does not hide it.
+    // Zero/missing input token usage fails preflight closed.
+    std::fs::write(p.dir.join("reply.jsonl"), preflight_reply(0, 0)).unwrap();
+    let out = p.papers(&["card", "--preflight"]);
+    assert_eq!(out.status.code(), Some(2), "{}", shown(&out));
+    assert!(
+        shown(&out).contains("no input token usage"),
+        "{}",
+        shown(&out)
+    );
+
+    // Explicit --cap fails preflight when input_tokens exceed the cap.
+    std::fs::write(p.dir.join("reply.jsonl"), preflight_reply(500, 1000)).unwrap();
+    let out = p.papers(&["card", "--preflight", "--cap", "1000"]);
+    assert_eq!(out.status.code(), Some(2), "{}", shown(&out));
+    assert!(shown(&out).contains("exceeded cap 1000"), "{}", shown(&out));
+    assert!(shown(&out).contains("start no cards"), "{}", shown(&out));
+
+    // A nonzero exit fails preflight.
     std::fs::write(p.dir.join("exit-code"), "4").unwrap();
     let out = p.papers(&["card", "--preflight"]);
     assert_eq!(out.status.code(), Some(2), "{}", shown(&out));
     assert!(shown(&out).contains("exit status: 4"), "{}", shown(&out));
     assert!(shown(&out).contains("start no cards"), "{}", shown(&out));
-    assert_eq!(p.read("args").unwrap().lines().nth(2), Some("2500"));
-    assert_eq!(p.calls(), 3);
+    assert_eq!(p.calls(), 5);
 }
 
 #[test]
@@ -356,4 +436,109 @@ fn preflight_needs_cards_switched_on() {
     assert_eq!(out.status.code(), Some(2), "{}", shown(&out));
     assert!(shown(&out).contains("cards = true"), "{}", shown(&out));
     assert_eq!(p.calls(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn default_card_command_uses_agy_and_falls_back_to_home_local_bin() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let p = project("default-agy", true);
+    std::fs::write(
+        p.dir.join("research.toml"),
+        "[papers]\nregistry = \"refs.jsonl\"\ncards = true\n",
+    )
+    .unwrap();
+
+    // Put an executable stub at $HOME/.local/bin/agy and omit it from PATH,
+    // so papers must resolve the ~/.local/bin/agy fallback automatically.
+    let home = p.dir.join("fake-home");
+    let local_bin = home.join(".local/bin");
+    std::fs::create_dir_all(&local_bin).unwrap();
+    let stub = local_bin.join("agy");
+    std::fs::write(&stub, STUB).unwrap();
+    let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&stub, perms).unwrap();
+    std::fs::write(local_bin.join("reply.jsonl"), reply(9, 0)).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_papers"))
+        .args(["card", "--key", "4"])
+        .current_dir(&p.dir)
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("run papers");
+    assert!(out.status.success(), "{}", shown(&out));
+    let card: serde_json::Value =
+        serde_json::from_str(&p.read("sources/cards/4.json").unwrap()).unwrap();
+    assert_eq!(card["model"], "gemini-4-neon");
+    assert_eq!(card["items"].as_array().unwrap().len(), 9);
+    let args = std::fs::read_to_string(local_bin.join("args")).unwrap();
+    let args_vec: Vec<&str> = args.lines().collect();
+    assert!(args_vec.contains(&"gemini-4-neon"), "{args}");
+    let timeout_pos = args_vec
+        .iter()
+        .position(|a| *a == "--print-timeout")
+        .unwrap();
+    assert_eq!(args_vec[timeout_pos + 1], "1200s");
+
+    // Relative/empty PATH segment pointing at a cwd executable must not shadow
+    // the $HOME/.local/bin/agy fallback (since card calls run in card-cwd).
+    let cwd_stub = p.dir.join("agy");
+    std::fs::write(&cwd_stub, "#!/bin/sh\nexit 99\n").unwrap();
+    let mut perms = std::fs::metadata(&cwd_stub).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&cwd_stub, perms).unwrap();
+    std::fs::write(local_bin.join("reply.jsonl"), preflight_reply(100, 200)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_papers"))
+        .args(["card", "--preflight"])
+        .current_dir(&p.dir)
+        .env("HOME", &home)
+        .env("PATH", ":/usr/bin:/bin")
+        .output()
+        .expect("run papers");
+    assert!(out.status.success(), "{}", shown(&out));
+    let args = std::fs::read_to_string(local_bin.join("args")).unwrap();
+    let args_vec: Vec<&str> = args.lines().collect();
+    let timeout_pos = args_vec
+        .iter()
+        .position(|a| *a == "--print-timeout")
+        .unwrap();
+    assert_eq!(args_vec[timeout_pos + 1], "300s");
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_claude_config_key_and_tilde_expansion_still_work() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let p = project("legacy-tilde", true);
+    let home = p.dir.join("fake-home");
+    let bin = home.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let stub = bin.join("custom-agy");
+    std::fs::write(&stub, STUB).unwrap();
+    let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&stub, perms).unwrap();
+    std::fs::write(bin.join("reply.jsonl"), reply(9, 0)).unwrap();
+
+    std::fs::write(
+        p.dir.join("research.toml"),
+        "[papers]\nregistry = \"refs.jsonl\"\ncards = true\nclaude = [\"~/.local/bin/custom-agy\"]\n",
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_papers"))
+        .args(["card", "--key", "4"])
+        .current_dir(&p.dir)
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("run papers");
+    assert!(out.status.success(), "{}", shown(&out));
+    let card: serde_json::Value =
+        serde_json::from_str(&p.read("sources/cards/4.json").unwrap()).unwrap();
+    assert_eq!(card["model"], "gemini-4-neon");
 }
