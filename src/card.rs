@@ -47,6 +47,12 @@ pub const CHECKER: &str = "claimcheck 0.10.0";
 /// Official Antigravity CLI `--settings` JSON denying all file, URL, shell,
 /// and MCP tools so the card call operates only on the supplied text.
 const SETTINGS_JSON: &str = r#"{"toolPermission":"strict","allowNonWorkspaceAccess":false,"permissions":{"deny":["read_file(*)","write_file(*)","read_url(*)","execute_url(*)","download_url(*)","command(*)","mcp(*)"]}}"#;
+/// Default prompt-token cap enforced by `papers card --preflight` (including
+/// cached input tokens). Measured on 2026-11-29 with official `agy` 1.5.19 on
+/// `gemini-4-neon`, a clean preflight used ~13,921 input tokens (`agy`'s
+/// built-in harness prompt plus `card_prompt.md` and `card_schema.json`).
+/// Raise it when the prompt, schema, or `agy` baseline grows.
+pub const PREFLIGHT_CAP: u32 = 20_000;
 /// The longest the preflight's canary call may take.
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// The longest a call may take.
@@ -542,16 +548,21 @@ pub fn parse_reply(bytes: &[u8], model: &str) -> Result<(Vec<Written>, Usage), S
         saw_json = true;
         match msg.get("event").and_then(Value::as_str) {
             Some("step_update") => {
-                if let Some(step) = msg.get("step_update")
-                    && step.get("step_type").and_then(Value::as_str) == Some("tool")
-                {
-                    let tool = step
-                        .get("tool_name")
-                        .and_then(Value::as_str)
-                        .or_else(|| step.pointer("/tool_info/name").and_then(Value::as_str))
-                        .unwrap_or("unknown");
-                    if tool != "finish" {
-                        return Err(format!("the call attempted a disallowed tool: {tool}"));
+                if let Some(step) = msg.get("step_update") {
+                    if step.get("subagent_info").is_some()
+                        || step.get("step_type").and_then(Value::as_str) == Some("subagent")
+                    {
+                        return Err("the call attempted to spawn a subagent".into());
+                    }
+                    if step.get("step_type").and_then(Value::as_str) == Some("tool") {
+                        let tool = step
+                            .get("tool_name")
+                            .and_then(Value::as_str)
+                            .or_else(|| step.pointer("/tool_info/name").and_then(Value::as_str))
+                            .unwrap_or("unknown");
+                        if tool != "finish" {
+                            return Err(format!("the call attempted a disallowed tool: {tool}"));
+                        }
                     }
                 }
             }
@@ -696,8 +707,6 @@ fn command(config: &Config, timeout: Duration) -> Result<(String, Command), Stri
             "stream-json",
             "--model",
             &config.card_model,
-            "--effort",
-            "low",
             "--disable-slash-commands",
             "--print-timeout",
             &format!("{}s", timeout.as_secs()),
@@ -712,13 +721,12 @@ fn command(config: &Config, timeout: Duration) -> Result<(String, Command), Stri
 }
 
 /// Runs the card call: `config.card_command` with one `stream-json` user event
-/// holding the card prompt and paper text on standard input, in an empty
-/// directory with strict tool-deny settings and slash commands disabled.
+/// holding `PROMPT` and the paper text inside `<paper_text>...</paper_text>` on
+/// standard input, in an empty directory with strict tool-deny settings and
+/// slash commands disabled.
 fn call(config: &Config, paper_text: &str) -> Result<Vec<u8>, String> {
     let (program, command) = command(config, TIMEOUT)?;
-    let content = format!(
-        "Use only the paper text below. Submit your final JSON answer immediately by calling the finish tool; do not use any other tools, read or write files, run commands, or ask questions.\n\n{PROMPT}\n\n---\n\n{paper_text}"
-    );
+    let content = format!("{PROMPT}\n\n<paper_text>\n{paper_text}\n</paper_text>");
     pdf::run_with_input(
         &program,
         command,
@@ -731,8 +739,9 @@ fn call(config: &Config, paper_text: &str) -> Result<Vec<u8>, String> {
 /// `papers card --preflight`: sends a minimal canary prompt through
 /// `[papers] card_command` (default: official `agy`) with the card call's
 /// strict settings and schema, verifies the reply parses cleanly without
-/// disallowed tool calls, and enforces `--cap` on input tokens if provided.
-pub fn preflight(config: &Config, cap: Option<u32>) -> Result<bool, String> {
+/// disallowed tool or subagent calls, and enforces `cap` on input tokens
+/// (failing closed when no input token usage is reported).
+pub fn preflight(config: &Config, cap: u32) -> Result<bool, String> {
     if !config.cards {
         return Err(
             "paper cards are off: set `cards = true` under [papers] in research.toml (DR043)"
@@ -740,14 +749,13 @@ pub fn preflight(config: &Config, cap: Option<u32>) -> Result<bool, String> {
         );
     }
     let (program, command) = command(config, PREFLIGHT_TIMEOUT)?;
-    let cap_note = cap.map_or(String::new(), |c| format!(", cap {c}"));
     println!(
-        "preflight: {} ({} with the card flags{cap_note})",
+        "preflight: {} ({} with the card flags, cap {cap})",
         config.card_command.join(" "),
         config.card_model
     );
     let content = format!(
-        "Preflight check: submit minimal valid JSON matching the schema ({{\"items\":[]}}) immediately by calling the finish tool. Do not use any other tools, read or write files, run commands, or ask questions.\n\n{PROMPT}"
+        "{PROMPT}\n\n<paper_text>\nPreflight canary: no paper text is supplied; submit {{\"items\":[]}} immediately.\n</paper_text>"
     );
     let raw = pdf::run_with_input(
         &program,
@@ -759,11 +767,12 @@ pub fn preflight(config: &Config, cap: Option<u32>) -> Result<bool, String> {
     .map_err(|e| format!("{e}; start no cards"))?;
     let (_, usage) = parse_reply(&raw, &config.card_model)
         .map_err(|e| format!("preflight reply invalid: {e}; start no cards"))?;
-    if let Some(limit) = cap
-        && usage.input_tokens > u64::from(limit)
-    {
+    if usage.input_tokens == 0 {
+        return Err("preflight saw no input token usage; start no cards".into());
+    }
+    if usage.input_tokens > u64::from(cap) {
         return Err(format!(
-            "preflight prompt tokens {} exceeded cap {limit}; start no cards",
+            "preflight prompt tokens {} exceeded cap {cap}; start no cards",
             usage.input_tokens
         ));
     }
@@ -840,8 +849,7 @@ pub fn run(
             &text.sha256[..text.sha256.len().min(12)]
         ));
     }
-    let content =
-        String::from_utf8(bytes.clone()).map_err(|_| format!("{} is not UTF-8", text.path))?;
+    let content = String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8", text.path))?;
     let card_path = path(config, key);
     let prompt_sha256 = http::sha256_hex(PROMPT.as_bytes());
     let shown = config.display(&card_path);
@@ -1267,7 +1275,7 @@ mod tests {
         let e = parse_reply(agy_err.as_bytes(), "gemini-4-neon").unwrap_err();
         assert!(e.contains("authentication required"), "{e}");
 
-        // Disallowed tool step in stream-json fails.
+        // Disallowed tool or subagent step in stream-json fails.
         let tool_err = concat!(
             r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command"}}"#,
             "\n",
@@ -1276,6 +1284,15 @@ mod tests {
         );
         let e = parse_reply(tool_err.as_bytes(), "gemini-4-neon").unwrap_err();
         assert!(e.contains("disallowed tool: run_command"), "{e}");
+
+        let subagent_err = concat!(
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"other","subagent_info":{"role":"helper"}}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"items":[]}}}"#,
+            "\n"
+        );
+        let e = parse_reply(subagent_err.as_bytes(), "gemini-4-neon").unwrap_err();
+        assert!(e.contains("subagent"), "{e}");
 
         // Legacy single-JSON error reply with null result must not shadow error.
         let e = parse_reply(

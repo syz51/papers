@@ -299,12 +299,13 @@ enum Command {
         reply: Option<PathBuf>,
         /// Make no card: send a minimal canary prompt through `[papers] card_command`
         /// (default: official `agy`) with the card call's strict settings and
-        /// schema, and exit 2 if it fails, calls a disallowed tool, exceeds
-        /// `--cap`, or takes over 5 minutes. Run it before a batch of cards.
+        /// schema, and exit 2 if it fails, calls a disallowed tool/subagent,
+        /// reports no input token usage, exceeds `--cap`, or takes over 5 minutes.
+        /// Run it before a batch of cards.
         #[arg(long, conflicts_with_all = ["key", "docling", "force", "reply"])]
         preflight: bool,
-        /// Optional prompt-token cap enforced on `papers card --preflight`
-        /// (off unless given).
+        /// The preflight's cap on input tokens (cached tokens included;
+        /// default 20000, a clean `agy` preflight takes about 14000).
         // `requires = "preflight"` would pass: a flag counts as present at false.
         #[arg(long, conflicts_with = "key")]
         cap: Option<u32>,
@@ -1193,7 +1194,7 @@ fn main() -> ExitCode {
             preflight: true,
             cap,
             ..
-        } => card::preflight(&config, cap),
+        } => card::preflight(&config, cap.unwrap_or(card::PREFLIGHT_CAP)),
         Command::Card {
             key,
             docling,

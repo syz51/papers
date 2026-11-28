@@ -182,6 +182,7 @@ fn a_card_keeps_checked_items_and_counts_the_dropped() {
     assert_eq!(stdin_json["event"], "user");
     let content = stdin_json["message"]["content"].as_str().unwrap();
     assert!(content.contains("Every number in the value must also appear in the quote"));
+    assert!(content.contains("<paper_text>"));
     assert!(content.contains(TEXT));
 
     let args = p.read("args").unwrap();
@@ -189,10 +190,13 @@ fn a_card_keeps_checked_items_and_counts_the_dropped() {
     for want in ["--disable-slash-commands", "gemini-4-neon"] {
         assert!(args.contains(&want), "{want} missing from {args:?}");
     }
+    assert!(
+        !args.contains(&"--effort"),
+        "should not override effort: {args:?}"
+    );
     let after = |flag: &str| args[args.iter().position(|a| *a == flag).unwrap() + 1];
     assert_eq!(after("--input-format"), "stream-json");
     assert_eq!(after("--output-format"), "stream-json");
-    assert_eq!(after("--effort"), "low");
     assert_eq!(after("--print-timeout"), "1200s");
     let settings: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(after("--settings")).unwrap()).unwrap();
@@ -372,11 +376,33 @@ fn preflight_runs_the_card_flags_through_the_command_and_checks_cap_and_exit() {
         stdin_json["message"]["content"]
             .as_str()
             .unwrap()
-            .contains("Preflight check")
+            .contains("Preflight canary")
     );
     assert!(p.read("sources/cards/4.json").is_none());
 
-    // --cap fails preflight when input_tokens exceed the cap.
+    // Default cap (20000) fails preflight when input_tokens exceed it.
+    std::fs::write(p.dir.join("reply.jsonl"), preflight_reply(10_000, 15_000)).unwrap();
+    let out = p.papers(&["card", "--preflight"]);
+    assert_eq!(out.status.code(), Some(2), "{}", shown(&out));
+    assert!(
+        shown(&out).contains("exceeded cap 20000"),
+        "{}",
+        shown(&out)
+    );
+    assert!(shown(&out).contains("start no cards"), "{}", shown(&out));
+
+    // Zero/missing input token usage fails preflight closed.
+    std::fs::write(p.dir.join("reply.jsonl"), preflight_reply(0, 0)).unwrap();
+    let out = p.papers(&["card", "--preflight"]);
+    assert_eq!(out.status.code(), Some(2), "{}", shown(&out));
+    assert!(
+        shown(&out).contains("no input token usage"),
+        "{}",
+        shown(&out)
+    );
+
+    // Explicit --cap fails preflight when input_tokens exceed the cap.
+    std::fs::write(p.dir.join("reply.jsonl"), preflight_reply(500, 1000)).unwrap();
     let out = p.papers(&["card", "--preflight", "--cap", "1000"]);
     assert_eq!(out.status.code(), Some(2), "{}", shown(&out));
     assert!(shown(&out).contains("exceeded cap 1000"), "{}", shown(&out));
@@ -388,7 +414,7 @@ fn preflight_runs_the_card_flags_through_the_command_and_checks_cap_and_exit() {
     assert_eq!(out.status.code(), Some(2), "{}", shown(&out));
     assert!(shown(&out).contains("exit status: 4"), "{}", shown(&out));
     assert!(shown(&out).contains("start no cards"), "{}", shown(&out));
-    assert_eq!(p.calls(), 3);
+    assert_eq!(p.calls(), 5);
 }
 
 #[test]
