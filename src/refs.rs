@@ -36,6 +36,20 @@ impl Doi {
         })
     }
 
+    /// The OSF id behind an OSF DOI (`10.31219/osf.io/2dxu5`,
+    /// `10.31235/osf.io/d5yx2`, or a versioned `10.31219/osf.io/2dxu5_v1`).
+    pub fn osf_id(&self) -> Option<&str> {
+        let (_, suffix) = self.0.split_once('/')?;
+        let id = suffix.strip_prefix("osf.io/")?;
+        is_osf_id(id).then_some(id)
+    }
+
+    /// Direct download URL for an OSF DOI (`https://osf.io/download/<id>/`).
+    pub fn osf_download_url(&self) -> Option<String> {
+        self.osf_id()
+            .map(|id| format!("https://osf.io/download/{id}/"))
+    }
+
     pub fn url(&self) -> String {
         format!("https://doi.org/{}", self.0)
     }
@@ -132,7 +146,7 @@ impl fmt::Display for Ref {
     }
 }
 
-fn strip_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+pub(crate) fn strip_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let head = s.get(..prefix.len())?;
     head.eq_ignore_ascii_case(prefix)
         .then(|| &s[prefix.len()..])
@@ -218,6 +232,79 @@ fn from_nber(s: &str) -> Option<Doi> {
     let digits = path.strip_prefix('w').or_else(|| path.strip_prefix('W'))?;
     (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
         .then(|| Doi(format!("10.3386/w{digits}")))
+}
+
+/// Non-item top-level routes on `osf.io` that are five or more ASCII letters
+/// and would otherwise look like an OSF GUID.
+const OSF_RESERVED: &[&str] = &[
+    "about",
+    "account",
+    "admin",
+    "collections",
+    "dashboard",
+    "download",
+    "downloads",
+    "explore",
+    "files",
+    "forum",
+    "guide",
+    "health",
+    "index",
+    "institutions",
+    "login",
+    "logout",
+    "media",
+    "meetings",
+    "myprojects",
+    "nodes",
+    "oauth",
+    "preprints",
+    "privacy",
+    "profile",
+    "project",
+    "projects",
+    "quick",
+    "quickfiles",
+    "register",
+    "registries",
+    "robots",
+    "search",
+    "settings",
+    "share",
+    "signin",
+    "signup",
+    "static",
+    "status",
+    "support",
+    "terms",
+    "users",
+];
+
+/// Whether `s` is an OSF node or preprint identifier: a 5–12 character ASCII
+/// alphanumeric GUID (not a reserved top-level route), optionally followed by
+/// `_v<N>` (`N >= 1`).
+pub(crate) fn is_osf_id(s: &str) -> bool {
+    let base = match s.split_once('_') {
+        Some((base, rest)) => {
+            let Some(digits) = rest.strip_prefix('v').or_else(|| rest.strip_prefix('V')) else {
+                return false;
+            };
+            if digits.is_empty()
+                || digits.starts_with('0')
+                || !digits.bytes().all(|b| b.is_ascii_digit())
+                || digits.parse::<u32>().is_err()
+            {
+                return false;
+            }
+            base
+        }
+        None => s,
+    };
+    if !(5..=12).contains(&base.len()) || !base.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let lower = base.to_ascii_lowercase();
+    !OSF_RESERVED.contains(&lower.as_str())
 }
 
 #[cfg(test)]
@@ -345,5 +432,41 @@ mod tests {
         let d = Doi::parse("10.5555/sap-2026-13").unwrap();
         assert_eq!(d.file_key(), "10.5555_sap-2026-13");
         assert_eq!(d.url(), "https://doi.org/10.5555/sap-2026-13");
+    }
+
+    #[test]
+    fn osf_dois_yield_download_urls() {
+        for (input, id) in [
+            ("10.31219/osf.io/2dxu5", "2dxu5"),
+            ("10.31219/osf.io/2dxu5_v1", "2dxu5_v1"),
+            ("10.31219/osf.io/2DXU5_V12", "2dxu5_v12"),
+            ("10.31235/osf.io/d5yx2", "d5yx2"),
+            ("https://doi.org/10.31219/osf.io/2dxu5", "2dxu5"),
+            ("https://dx.doi.org/10.31234/osf.io/abc12_v2", "abc12_v2"),
+        ] {
+            let d = Doi::parse(input).unwrap();
+            assert_eq!(d.osf_id(), Some(id), "{input}");
+            assert_eq!(
+                d.osf_download_url().as_deref(),
+                Some(format!("https://osf.io/download/{id}/").as_str()),
+                "{input}"
+            );
+        }
+        for non_osf in [
+            "10.5555/sap-2026-13",
+            "10.31219/osf.io/ab12",
+            "10.31219/osf.io/login",
+            "10.31219/osf.io/2dxu5_v0",
+            "10.31219/osf.io/2dxu5_v01",
+            "10.31219/osf.io/2dxu5_v+1",
+            "10.31219/osf.io/2dxu5_v+01",
+            "10.31219/osf.io/2dxu5_v",
+            "10.31219/osf.io/2dxu5_x1",
+            "10.31219/osf.io/2dxu5/extra",
+        ] {
+            let d = Doi::parse(non_osf).unwrap();
+            assert_eq!(d.osf_id(), None, "{non_osf}");
+            assert_eq!(d.osf_download_url(), None, "{non_osf}");
+        }
     }
 }
