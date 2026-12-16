@@ -116,7 +116,13 @@ enum Command {
         #[arg(long, value_enum, default_value_t = sources::Source::Arxiv)]
         source: sources::Source,
         /// Results to return (at most 200).
-        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u16).range(1..=200))]
+        #[arg(
+            long,
+            alias = "limit",
+            short_alias = 'n',
+            default_value_t = 20,
+            value_parser = clap::value_parser!(u16).range(1..=200)
+        )]
         max: u16,
         /// Only papers first submitted on or after this date (YYYY-MM-DD).
         #[arg(long, value_name = "YYYY-MM-DD", value_parser = parse_date)]
@@ -6947,5 +6953,52 @@ mod tests {
         assert!(parse(&["papers", "stub", "--title", "A Title"]).is_ok());
         assert!(parse(&["papers", "stub"]).is_err());
         assert!(parse(&["papers", "stub", "openalex:W1", "--title", "A Title"]).is_err());
+    }
+
+    #[test]
+    fn search_max_accepts_hidden_limit_and_n_aliases() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+
+        let parse_max = |args: &[&str]| match Cli::try_parse_from(args).map(|c| c.command) {
+            Ok(Command::Search { max, .. }) => Ok(max),
+            Ok(_) => panic!("expected Command::Search"),
+            Err(e) => Err(e),
+        };
+
+        assert_eq!(
+            parse_max(&["papers", "search", "q", "--max", "5"]).unwrap(),
+            5
+        );
+        assert_eq!(
+            parse_max(&["papers", "search", "q", "--limit", "5"]).unwrap(),
+            5
+        );
+        assert_eq!(parse_max(&["papers", "search", "q", "-n", "5"]).unwrap(), 5);
+
+        // Out-of-range values rejected through aliases identically to --max.
+        assert!(parse_max(&["papers", "search", "q", "--limit", "0"]).is_err());
+        assert!(parse_max(&["papers", "search", "q", "--limit", "201"]).is_err());
+        assert!(parse_max(&["papers", "search", "q", "-n", "0"]).is_err());
+        assert!(parse_max(&["papers", "search", "q", "-n", "201"]).is_err());
+
+        // Combining an alias with --max is rejected.
+        assert!(parse_max(&["papers", "search", "q", "--max", "5", "--limit", "5"]).is_err());
+        assert!(parse_max(&["papers", "search", "q", "--max", "5", "-n", "5"]).is_err());
+
+        // Hidden aliases do not alter `papers search -h` or `papers search --help`.
+        let mut cmd = Cli::command();
+        let search = cmd
+            .find_subcommand_mut("search")
+            .expect("search subcommand");
+        for help in [
+            search.render_help().to_string(),
+            search.render_long_help().to_string(),
+        ] {
+            assert!(help.contains("      --max <MAX>"), "{help}");
+            assert!(!help.contains("--limit"), "{help}");
+            assert!(!help.contains(" -n"), "{help}");
+            assert!(!help.contains("alias"), "{help}");
+        }
     }
 }
