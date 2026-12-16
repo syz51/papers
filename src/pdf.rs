@@ -424,9 +424,73 @@ pub struct PageLink {
     pub cited: bool,
 }
 
+/// Direct PDF download URL (`https://osf.io/download/<id>/`) for an OSF
+/// landing page or OSF DOI (`osf.io/<id>`, `osf.io/<id>_vN`,
+/// `osf.io/preprints/<provider>/<id>`, `doi.org/10.<reg>/osf.io/<id>`, or a
+/// bare `10.<reg>/osf.io/<id>`). Returns `None` for non-OSF URLs, non-item
+/// OSF routes, and URLs already on `/download/<id>/`.
+pub fn osf_download_url(input: &str) -> Option<String> {
+    let s = input.trim();
+    if let Some(doi) = crate::refs::Doi::parse(s) {
+        return doi.osf_download_url();
+    }
+    let rest = if let Some(after) =
+        crate::refs::strip_ci(s, "https://").or_else(|| crate::refs::strip_ci(s, "http://"))
+    {
+        after
+    } else if s
+        .split(['/', '?', '#'])
+        .next()
+        .is_some_and(|head| head.contains(':'))
+    {
+        return None;
+    } else {
+        s
+    };
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let (host, path) = rest.split_once('/')?;
+    if !host.eq_ignore_ascii_case("osf.io") && !host.eq_ignore_ascii_case("www.osf.io") {
+        return None;
+    }
+    let path = path.trim_end_matches('/');
+    if path.is_empty() {
+        return None;
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    if segments.iter().any(|seg| seg.is_empty()) {
+        return None;
+    }
+    let id = match segments.as_slice() {
+        [id] => *id,
+        [id, tail] if tail.eq_ignore_ascii_case("download") => *id,
+        [preprints, provider, id]
+            if preprints.eq_ignore_ascii_case("preprints") && is_osf_provider(provider) =>
+        {
+            *id
+        }
+        [preprints, provider, id, tail]
+            if preprints.eq_ignore_ascii_case("preprints")
+                && is_osf_provider(provider)
+                && tail.eq_ignore_ascii_case("download") =>
+        {
+            *id
+        }
+        _ => return None,
+    };
+    crate::refs::is_osf_id(id)
+        .then(|| format!("https://osf.io/download/{}/", id.to_ascii_lowercase()))
+}
+
+fn is_osf_provider(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 /// PDF links on an HTML landing page at `base`: the `citation_pdf_url` meta tag,
-/// then `href`s on the page's own host that end in `.pdf` or are a known
-/// repository download path. At most a few, deduplicated.
+/// any repository-specific download URL for `base` (such as OSF's
+/// `/download/<id>/`), then `href`s on the page's own host that end in `.pdf`
+/// or are a known repository download path. At most a few, deduplicated.
 pub fn page_pdf_links(html: &str, base: &str) -> Vec<PageLink> {
     let Ok(base_host) = host(base) else {
         return Vec::new();
@@ -446,6 +510,9 @@ pub fn page_pdf_links(html: &str, base: &str) -> Vec<PageLink> {
         if name.eq_ignore_ascii_case("citation_pdf_url") {
             push(&content, true);
         }
+    }
+    if let Some(url) = osf_download_url(base) {
+        push(&url, true);
     }
     let lower = html.to_ascii_lowercase();
     for (start, _) in lower.match_indices("href=") {
@@ -941,5 +1008,136 @@ pub(crate) mod tests {
         );
         assert_eq!(unescape("a&amp;lt;b&amp;c"), "a&lt;b&c");
         assert_eq!(doi("<html>no metadata</html>"), None);
+    }
+
+    #[test]
+    fn resolves_osf_landing_pages_and_dois_to_download_urls() {
+        for (input, expected) in [
+            ("osf.io/2dxu5", "https://osf.io/download/2dxu5/"),
+            ("osf.io/2dxu5/", "https://osf.io/download/2dxu5/"),
+            (
+                "osf.io/2dxu5?next=https://example.org",
+                "https://osf.io/download/2dxu5/",
+            ),
+            ("https://osf.io/2dxu5", "https://osf.io/download/2dxu5/"),
+            ("https://osf.io/2dxu5/", "https://osf.io/download/2dxu5/"),
+            ("http://osf.io/2dxu5", "https://osf.io/download/2dxu5/"),
+            ("https://www.osf.io/2dxu5", "https://osf.io/download/2dxu5/"),
+            (
+                "https://osf.io/2dxu5_v1",
+                "https://osf.io/download/2dxu5_v1/",
+            ),
+            (
+                "https://osf.io/2dxu5_v12/",
+                "https://osf.io/download/2dxu5_v12/",
+            ),
+            (
+                "https://OSF.IO/2DXU5_V1?foo=1#top",
+                "https://osf.io/download/2dxu5_v1/",
+            ),
+            (
+                "https://osf.io/2dxu5_v1/download",
+                "https://osf.io/download/2dxu5_v1/",
+            ),
+            (
+                "https://osf.io/preprints/psyarxiv/2dxu5",
+                "https://osf.io/download/2dxu5/",
+            ),
+            (
+                "https://osf.io/preprints/metaarxiv/2dxu5_v1/",
+                "https://osf.io/download/2dxu5_v1/",
+            ),
+            (
+                "https://osf.io/preprints/osf/2dxu5_v1/download",
+                "https://osf.io/download/2dxu5_v1/",
+            ),
+            ("10.31219/osf.io/2dxu5", "https://osf.io/download/2dxu5/"),
+            (
+                "10.31219/osf.io/2dxu5_v1",
+                "https://osf.io/download/2dxu5_v1/",
+            ),
+            ("10.31235/osf.io/d5yx2", "https://osf.io/download/d5yx2/"),
+            (
+                "https://doi.org/10.31219/osf.io/2dxu5",
+                "https://osf.io/download/2dxu5/",
+            ),
+            (
+                "https://dx.doi.org/10.31219/osf.io/2dxu5_v2",
+                "https://osf.io/download/2dxu5_v2/",
+            ),
+        ] {
+            assert_eq!(
+                osf_download_url(input).as_deref(),
+                Some(expected),
+                "{input:?}"
+            );
+        }
+
+        for rejected in [
+            "https://osf.io/",
+            "https://osf.io/download/2dxu5/",
+            "https://osf.io/download/2dxu5",
+            "https://osf.io/download/download",
+            "https://osf.io/search",
+            "https://osf.io/login",
+            "https://osf.io/preprints",
+            "https://osf.io/preprints/psyarxiv",
+            "https://osf.io/2dxu5/files",
+            "https://osf.io/2dxu5/wiki/home",
+            "https://osf.io/api/v2/nodes/2dxu5",
+            "https://osf.io//2dxu5",
+            "https://files.osf.io/v1/resources/2dxu5",
+            "https://notosf.io/2dxu5",
+            "https://osf.io.example.com/2dxu5",
+            "https://osf.io/ab12",
+            "https://osf.io/2dxu5_v0",
+            "https://osf.io/2dxu5_v01",
+            "https://osf.io/2dxu5_v",
+            "https://osf.io/2dxu5_x1",
+            "https://osf.io/2dxu5_v1_v2",
+            "https://osf.io/2dxu5.pdf",
+            "ftp://osf.io/2dxu5",
+            "10.1016/j.jfe.2024.01.001",
+            "https://example.org/2dxu5",
+        ] {
+            assert_eq!(osf_download_url(rejected), None, "{rejected:?}");
+        }
+    }
+
+    #[test]
+    fn page_pdf_links_includes_osf_download_url_for_landing_pages() {
+        let spa = "<html><head><title>OSF Preprints</title></head><body><div id='app'></div></body></html>";
+        assert_eq!(
+            page_pdf_links(spa, "https://osf.io/2dxu5"),
+            [PageLink {
+                url: "https://osf.io/download/2dxu5/".into(),
+                cited: true,
+            }]
+        );
+        assert_eq!(
+            page_pdf_links(spa, "https://osf.io/2dxu5_v1"),
+            [PageLink {
+                url: "https://osf.io/download/2dxu5_v1/".into(),
+                cited: true,
+            }]
+        );
+        assert_eq!(
+            page_pdf_links(spa, "https://osf.io/preprints/metaarxiv/2dxu5_v1"),
+            [PageLink {
+                url: "https://osf.io/download/2dxu5_v1/".into(),
+                cited: true,
+            }]
+        );
+        // Already a /download/<id>/ page (e.g. a non-PDF node returning HTML): no self-loop.
+        assert!(page_pdf_links(spa, "https://osf.io/download/swz75/").is_empty());
+        // Deduplicated when citation_pdf_url already names the same download URL.
+        let with_meta = r#"<html><head><meta name="citation_pdf_url" content="https://osf.io/download/2dxu5/"></head></html>"#;
+        assert_eq!(
+            page_pdf_links(with_meta, "https://osf.io/2dxu5"),
+            [PageLink {
+                url: "https://osf.io/download/2dxu5/".into(),
+                cited: true,
+            }]
+        );
     }
 }

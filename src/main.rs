@@ -2605,21 +2605,49 @@ impl Candidate {
 }
 
 /// PDF candidates from OpenAlex's open-access locations: PDF URLs first, then
-/// landing pages, deduplicated, in OpenAlex's order.
+/// landing pages (with any OSF `/download/<id>/` candidate just ahead of its
+/// landing page), deduplicated, in OpenAlex's order.
 fn oa_candidates(locations: &[openalex::Location]) -> Vec<Candidate> {
     let pdfs = locations
         .iter()
-        .filter_map(|l| l.pdf_url.clone().map(Candidate::Pdf));
-    let pages = locations.iter().filter_map(|l| match l.pdf_url {
-        None => l.landing_page_url.clone().map(Candidate::Landing),
-        Some(_) => None,
-    });
+        .filter_map(|l| l.pdf_url.as_ref())
+        .flat_map(|pdf| {
+            pdf::osf_download_url(pdf)
+                .map(Candidate::Pdf)
+                .into_iter()
+                .chain(std::iter::once(Candidate::Pdf(pdf.clone())))
+        });
+    let pages = locations
+        .iter()
+        .filter(|l| l.pdf_url.is_none())
+        .filter_map(|l| l.landing_page_url.as_ref())
+        .flat_map(|page| {
+            pdf::osf_download_url(page)
+                .map(Candidate::Pdf)
+                .into_iter()
+                .chain(std::iter::once(Candidate::Landing(page.clone())))
+        });
     let mut out: Vec<Candidate> = Vec::new();
     for c in pdfs.chain(pages) {
         if http::host(c.url()).is_ok() && !out.iter().any(|o| o.url() == c.url()) {
             out.push(c);
         }
     }
+    out
+}
+
+/// Candidates for a direct http(s) URL without a paper id: a `.pdf` URL as a
+/// direct PDF, an OSF landing page via `/download/<id>/` with the landing page
+/// as fallback, and anything else as a landing page.
+fn url_candidates(input: &str) -> Vec<Candidate> {
+    if input.to_ascii_lowercase().ends_with(".pdf") {
+        return vec![Candidate::Pdf(input.to_owned())];
+    }
+    let mut out = Vec::new();
+    if let Some(dl) = pdf::osf_download_url(input) {
+        out.push(Candidate::Pdf(dl));
+    }
+    out.push(Candidate::Landing(input.to_owned()));
     out
 }
 
@@ -2793,6 +2821,23 @@ fn existing_text(config: &config::Config, recorded: &[registry::Text]) -> Option
     None
 }
 
+fn normalize_read_input(input: &str) -> String {
+    let trimmed = input.trim();
+    if Ref::parse(trimmed).is_err()
+        && text::normalize_url(trimmed).is_none()
+        && pdf::osf_download_url(trimmed).is_some()
+    {
+        format!("https://{trimmed}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Fallback candidate when neither Crossref nor OpenAlex indexes `doi`.
+fn unindexed_doi_fallback(doi: &Doi) -> Option<Candidate> {
+    doi.osf_download_url().map(Candidate::Pdf)
+}
+
 /// Reads `o`'s paper; `pdftotext` is `pdf::PDFTOTEXT`, or a stand-in in tests.
 fn read(
     http: &Http,
@@ -2862,6 +2907,7 @@ fn read(
             (input, None, records)
         }
     };
+    let input = normalize_read_input(&input);
     // The registry's entries for the paper come first: the one `--key` names,
     // else those with the reference's arXiv id, DOI or URL.
     let registered: Vec<registry::Reference> = match &entry {
@@ -2946,6 +2992,7 @@ fn read_from(
     entry: Option<registry::Reference>,
 ) -> Result<bool, String> {
     // `None`: an http(s) URL without a paper id, read as a PDF or landing page.
+    let input = normalize_read_input(&input);
     let reference = match Ref::parse(&input) {
         Ok(r) => Some(r),
         Err(_) if text::normalize_url(&input).is_some() => None,
@@ -3423,17 +3470,24 @@ fn download(
             target.title = paper.title;
             vec![Candidate::Pdf(format!("https://arxiv.org/pdf/{id}"))]
         }
-        Some(Ref::Doi(doi)) => {
-            let (title, candidates) = doi_candidates(http, doi)?.ok_or_else(|| {
-                format!("not found: neither Crossref nor OpenAlex knows doi:{doi}")
-            })?;
-            target.title = title;
-            candidates
-        }
-        None if input.to_ascii_lowercase().ends_with(".pdf") => {
-            vec![Candidate::Pdf(input.to_owned())]
-        }
-        None => vec![Candidate::Landing(input.to_owned())],
+        Some(Ref::Doi(doi)) => match doi_candidates(http, doi)? {
+            Some((title, candidates)) => {
+                target.title = title;
+                candidates
+            }
+            None => match unindexed_doi_fallback(doi) {
+                Some(dl) => {
+                    println!("neither Crossref nor OpenAlex knows doi:{doi}");
+                    vec![dl]
+                }
+                None => {
+                    return Err(format!(
+                        "not found: neither Crossref nor OpenAlex knows doi:{doi}"
+                    ));
+                }
+            },
+        },
+        None => url_candidates(input),
     };
     let mut tried = Vec::new();
     // Candidates whose plain-HTTP reply was a JavaScript check page.
@@ -3497,7 +3551,23 @@ fn download(
                 }
                 doi = Some(page_doi);
             }
-            Ok(None) => println!("neither Crossref nor OpenAlex knows doi:{page_doi}"),
+            Ok(None) => {
+                println!("neither Crossref nor OpenAlex knows doi:{page_doi}");
+                if let Some(dl) = unindexed_doi_fallback(&page_doi)
+                    && !tried.iter().any(|t| t.url() == dl.url())
+                    && let Some(saved) = try_candidates(
+                        http,
+                        vec![dl],
+                        &mut tried,
+                        &mut challenged,
+                        &mut rejected,
+                        None,
+                        &target,
+                    )?
+                {
+                    return Ok(Some(saved));
+                }
+            }
             Err(e) => println!("doi:{page_doi}: {e}"),
         }
     }
@@ -3597,18 +3667,25 @@ fn first_page_holds_title(target: &Target, body: &[u8]) -> Result<(), String> {
 }
 
 /// Looks `doi` up and prints it. Returns its title and the open-access
-/// candidates OpenAlex lists for it; `None` when neither Crossref nor OpenAlex
-/// knows it.
+/// candidates OpenAlex lists for it (plus any OSF `/download/<id>/` candidate
+/// for an OSF DOI); `None` when neither Crossref nor OpenAlex knows it.
 fn doi_candidates(http: &Http, doi: &Doi) -> Result<Option<(String, Vec<Candidate>)>, String> {
     let Some(r) = Resolved::fetch(http, doi)? else {
         return Ok(None);
     };
     print_resolved(&r, None, true, false);
     let locations = r.openalex.as_ref().map_or(&[][..], |o| &o.oa_locations);
-    Ok(Some((
-        r.record().titles[0].clone(),
-        oa_candidates(locations),
-    )))
+    let mut candidates = oa_candidates(locations);
+    if let Some(dl) = doi.osf_download_url()
+        && !candidates.iter().any(|c| c.url() == dl)
+    {
+        let pos = candidates
+            .iter()
+            .position(|c| !matches!(c, Candidate::Pdf(_)))
+            .unwrap_or(candidates.len());
+        candidates.insert(pos, Candidate::Pdf(dl));
+    }
+    Ok(Some((r.record().titles[0].clone(), candidates)))
 }
 
 /// Retries the JavaScript check pages in `challenged` with `browse`, and
@@ -6442,6 +6519,321 @@ mod tests {
                 Candidate::Landing("https://doi.org/10.5555/sap-2026-13".into()),
             ]
         );
+    }
+
+    #[test]
+    fn osf_candidates_from_urls_oa_locations_and_dois() {
+        use crate::http::seed_cache;
+
+        // Direct URLs: OSF landing pages (plain, versioned, preprint provider) try /download/<id>/ first.
+        assert_eq!(
+            url_candidates("https://osf.io/2dxu5"),
+            [
+                Candidate::Pdf("https://osf.io/download/2dxu5/".into()),
+                Candidate::Landing("https://osf.io/2dxu5".into()),
+            ]
+        );
+        assert_eq!(
+            url_candidates("https://osf.io/2dxu5_v1"),
+            [
+                Candidate::Pdf("https://osf.io/download/2dxu5_v1/".into()),
+                Candidate::Landing("https://osf.io/2dxu5_v1".into()),
+            ]
+        );
+        assert_eq!(
+            url_candidates("https://osf.io/preprints/psyarxiv/2dxu5_v2/"),
+            [
+                Candidate::Pdf("https://osf.io/download/2dxu5_v2/".into()),
+                Candidate::Landing("https://osf.io/preprints/psyarxiv/2dxu5_v2/".into()),
+            ]
+        );
+        assert_eq!(
+            url_candidates("https://osf.io/download/2dxu5/"),
+            [Candidate::Landing("https://osf.io/download/2dxu5/".into())]
+        );
+        assert_eq!(
+            url_candidates("https://example.org/paper.pdf"),
+            [Candidate::Pdf("https://example.org/paper.pdf".into())]
+        );
+
+        // OpenAlex OA locations: explicit PDF URLs stay first; OSF landing pages and OSF DOIs
+        // get deduplicated /download/<id>/ candidates ahead of their landing pages.
+        let loc = |pdf: Option<&str>, page: Option<&str>| openalex::Location {
+            pdf_url: pdf.map(str::to_owned),
+            landing_page_url: page.map(str::to_owned),
+            version: None,
+            source: None,
+        };
+        let oa = oa_candidates(&[
+            loc(None, Some("https://osf.io/2dxu5")),
+            loc(None, Some("https://doi.org/10.31219/osf.io/2dxu5")),
+            loc(None, Some("https://osf.io/2dxu5_v1")),
+            loc(Some("https://journal.org/paper.pdf"), None),
+            loc(
+                Some("https://osf.io/2dxu5_v2/download"),
+                Some("https://osf.io/2dxu5_v2"),
+            ),
+            loc(
+                Some("https://osf.io/preprints/osf/abc12_v1/download"),
+                Some("https://osf.io/preprints/osf/abc12_v1"),
+            ),
+        ]);
+        assert_eq!(
+            oa,
+            [
+                Candidate::Pdf("https://journal.org/paper.pdf".into()),
+                Candidate::Pdf("https://osf.io/download/2dxu5_v2/".into()),
+                Candidate::Pdf("https://osf.io/2dxu5_v2/download".into()),
+                Candidate::Pdf("https://osf.io/download/abc12_v1/".into()),
+                Candidate::Pdf("https://osf.io/preprints/osf/abc12_v1/download".into()),
+                Candidate::Pdf("https://osf.io/download/2dxu5/".into()),
+                Candidate::Landing("https://osf.io/2dxu5".into()),
+                Candidate::Landing("https://doi.org/10.31219/osf.io/2dxu5".into()),
+                Candidate::Pdf("https://osf.io/download/2dxu5_v1/".into()),
+                Candidate::Landing("https://osf.io/2dxu5_v1".into()),
+            ]
+        );
+
+        // DOI lookup: 10.31219/osf.io/<id> (plain and versioned) gets /download/<id>/ even when
+        // OpenAlex has no oa_locations.
+        let dir = std::env::temp_dir().join(format!("papers-osf-doi-cand-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = dir.join("cache");
+        for (doi_str, work_id) in [
+            ("10.31219/osf.io/2dxu5", "W9000000101"),
+            ("10.31219/osf.io/2dxu5_v1", "W9000000102"),
+        ] {
+            seed_cache(
+                &cache,
+                &format!("https://api.crossref.org/works/{doi_str}"),
+                404,
+                "",
+            );
+            let work = serde_json::json!({
+                "id": format!("https://openalex.org/{work_id}"),
+                "doi": format!("https://doi.org/{doi_str}"),
+                "title": "Synthetic OSF Preprint",
+                "display_name": "Synthetic OSF Preprint",
+                "publication_year": 2026,
+                "type": "preprint",
+                "authorships": [],
+                "locations": [],
+            });
+            seed_cache(
+                &cache,
+                &format!("https://api.openalex.org/works/doi:{doi_str}"),
+                200,
+                &work.to_string(),
+            );
+        }
+        let http = Http::new().with_cache(http::Cache {
+            dir: cache,
+            refresh: false,
+        });
+        let (title, cands) = doi_candidates(&http, &Doi::parse("10.31219/osf.io/2dxu5").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(title, "Synthetic OSF Preprint");
+        assert_eq!(
+            cands,
+            [Candidate::Pdf("https://osf.io/download/2dxu5/".into())]
+        );
+        let (_, cands_v1) = doi_candidates(&http, &Doi::parse("10.31219/osf.io/2dxu5_v1").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cands_v1,
+            [Candidate::Pdf("https://osf.io/download/2dxu5_v1/".into())]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Non-PDF OSF nodes return 500 JSON or HTML on `/download/<id>/`: they are
+    /// cleanly skipped without writing garbage files, and later candidates still
+    /// succeed.
+    #[test]
+    fn try_candidates_skips_non_pdf_osf_download_and_falls_through() {
+        use crate::http::response;
+
+        let dir = std::env::temp_dir().join(format!("papers-osf-nonpdf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = config::Config::load(None, &dir).unwrap();
+        let absent = pdf::tests::fake_program("absent");
+        let make_target = |name: &str| Target {
+            config: &config,
+            dir: dir.clone(),
+            name: name.to_owned(),
+            title: "Synthetic Fallback Paper".to_owned(),
+            extraction: registry::Extraction::Plain,
+            pdftotext: &absent,
+            docling: &config.docling,
+        };
+        let pdf = tiny_pdf("Synthetic Fallback Paper");
+        let err_500 = || {
+            response(
+                "500 Internal Server Error",
+                &["Content-Type: application/json", "Retry-After: 0"],
+                r#"{"errors":[{"detail":"Server error"}]}"#,
+            )
+        };
+        let html_200 = || {
+            response(
+                "200 OK",
+                &["Content-Type: text/html; charset=utf-8"],
+                "<html><body>OSF project page</body></html>",
+            )
+        };
+        let json_200 = || {
+            response(
+                "200 OK",
+                &["Content-Type: application/json"],
+                r#"{"detail":"not a file"}"#,
+            )
+        };
+
+        // Case 1: Only non-PDF responses (500 JSON retried twice, 200 HTML, 200 JSON) -> Ok(None), no files saved.
+        let (base, server) = http::serve(vec![err_500(), err_500(), html_200(), json_200()]);
+        let http = Http::new();
+        let mut tried = Vec::new();
+        let mut challenged = Vec::new();
+        let mut rejected = Vec::new();
+        let saved = try_candidates(
+            &http,
+            vec![
+                Candidate::Pdf(format!("{base}/download/swz75/")),
+                Candidate::Pdf(format!("{base}/download/html1/")),
+                Candidate::Pdf(format!("{base}/download/json1/")),
+            ],
+            &mut tried,
+            &mut challenged,
+            &mut rejected,
+            None,
+            &make_target("nonpdf_only"),
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert!(saved.is_none());
+        assert!(challenged.is_empty());
+        assert!(!dir.join("nonpdf_only.pdf").exists());
+        assert!(!dir.join("nonpdf_only.txt").exists());
+
+        // Case 2: 500 JSON + 200 HTML fall through cleanly to a later candidate (302 -> PDF).
+        let (base, server) = http::serve(vec![
+            err_500(),
+            err_500(),
+            html_200(),
+            response("302 Found", &["Location: /files/paper.pdf"], ""),
+            response("200 OK", &["Content-Type: application/pdf"], &pdf),
+        ]);
+        let mut tried = Vec::new();
+        let mut challenged = Vec::new();
+        let mut rejected = Vec::new();
+        let saved = try_candidates(
+            &http,
+            vec![
+                Candidate::Pdf(format!("{base}/download/swz75/")),
+                Candidate::Pdf(format!("{base}/download/html1/")),
+                Candidate::Pdf(format!("{base}/download/2dxu5_v1/")),
+            ],
+            &mut tried,
+            &mut challenged,
+            &mut rejected,
+            None,
+            &make_target("fallthrough"),
+        )
+        .unwrap();
+        let heads = server.join().unwrap();
+        assert!(heads.last().unwrap().starts_with("GET /files/paper.pdf "));
+        match saved {
+            Some(Saved::Text(t)) => {
+                assert_eq!(
+                    t.origin.as_deref(),
+                    Some(format!("{base}/files/paper.pdf").as_str())
+                );
+            }
+            _ => panic!("expected extracted text from fallback PDF"),
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn schemeless_osf_url_matches_registered_entry_and_unindexed_doi_falls_back() {
+        // Scheme-less `osf.io/<id>` normalizes before registry lookup so `read`
+        // reuses a recorded text without touching the network.
+        assert_eq!(normalize_read_input("osf.io/2dxu5"), "https://osf.io/2dxu5");
+        assert_eq!(
+            normalize_read_input("10.31219/osf.io/2dxu5"),
+            "10.31219/osf.io/2dxu5"
+        );
+        let dir = std::env::temp_dir().join(format!("papers-osf-reg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("texts")).unwrap();
+        std::fs::write(dir.join("research.toml"), "[papers]\n").unwrap();
+        std::fs::write(dir.join("texts/osf1.txt"), "recorded osf text").unwrap();
+        let mut r = registry::Reference::new("osf1".into());
+        r.title = Some("Registered OSF Preprint".into());
+        r.ids.url = Some("https://osf.io/2dxu5".into());
+        r.texts = vec![registry::Text {
+            path: "texts/osf1.txt".into(),
+            sha256: http::sha256_hex(b"recorded osf text"),
+            origin: Some("https://osf.io/download/2dxu5/".into()),
+            retrieved: None,
+            extra: serde_json::Map::new(),
+        }];
+        std::fs::write(dir.join("references.jsonl"), registry::render(&[r])).unwrap();
+        let config = config::Config::load(Some(&dir.join("research.toml")), &dir).unwrap();
+        let absent = pdf::tests::fake_program("absent");
+        let opts = ReadOptions {
+            reference: Some("osf.io/2dxu5".into()),
+            key: None,
+            out: None,
+            record: false,
+            force: false,
+            extraction: None,
+            browser: false,
+        };
+        assert!(read(&Http::new(), &config, &opts, &absent).unwrap());
+
+        // Unindexed OSF DOIs fall back to `/download/<id>/` while ordinary DOIs do not.
+        assert_eq!(
+            unindexed_doi_fallback(&Doi::parse("10.31219/osf.io/2dxu5_v1").unwrap()),
+            Some(Candidate::Pdf(
+                "https://osf.io/download/2dxu5_v1/".to_owned()
+            ))
+        );
+        assert_eq!(
+            unindexed_doi_fallback(&Doi::parse("10.5555/not-osf").unwrap()),
+            None
+        );
+
+        // When both Crossref and OpenAlex return 404, `doi_candidates` returns Ok(None)
+        // and the fallback supplies `/download/<id>/`.
+        let cache = dir.join("cache");
+        http::seed_cache(
+            &cache,
+            "https://api.crossref.org/works/10.31219/osf.io/2dxu5_v9",
+            404,
+            "",
+        );
+        http::seed_cache(
+            &cache,
+            "https://api.openalex.org/works/doi:10.31219/osf.io/2dxu5_v9",
+            404,
+            "",
+        );
+        let cached_http = Http::new().with_cache(http::Cache {
+            dir: cache,
+            refresh: false,
+        });
+        let unindexed = Doi::parse("10.31219/osf.io/2dxu5_v9").unwrap();
+        assert!(doi_candidates(&cached_http, &unindexed).unwrap().is_none());
+        assert_eq!(
+            unindexed_doi_fallback(&unindexed),
+            Some(Candidate::Pdf(
+                "https://osf.io/download/2dxu5_v9/".to_owned()
+            ))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
