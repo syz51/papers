@@ -6986,14 +6986,19 @@ mod tests {
         assert!(parse_max(&["papers", "search", "q", "--max", "5", "--limit", "5"]).is_err());
         assert!(parse_max(&["papers", "search", "q", "--max", "5", "-n", "5"]).is_err());
 
-        // Hidden aliases do not alter `papers search --help`.
+        // Hidden aliases do not alter `papers search -h` or `papers search --help`.
         let mut cmd = Cli::command();
         let search = cmd
             .find_subcommand_mut("search")
             .expect("search subcommand");
-        let help = search.render_help().to_string();
-        assert!(help.contains("      --max <MAX>"), "{help}");
-        assert!(!help.contains("--limit"), "{help}");
-        assert!(!help.contains("-n,"), "{help}");
+        for help in [
+            search.render_help().to_string(),
+            search.render_long_help().to_string(),
+        ] {
+            assert!(help.contains("      --max <MAX>"), "{help}");
+            assert!(!help.contains("--limit"), "{help}");
+            assert!(!help.contains(" -n"), "{help}");
+            assert!(!help.contains("alias"), "{help}");
+        }
     }
 }
