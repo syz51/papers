@@ -61,7 +61,7 @@ This needs Rust 1.99 or newer (edition 2024). `papers read` can retry a page tha
 | `verify` | Compare registry entries (or notes) with arXiv, Crossref, OpenAlex | `papers verify --keys 12,40 --format jsonl` |
 | `read` | Download an open-access PDF and extract its text (plain or layout), with a sha256 manifest; or convert the saved PDF with Docling as a second text | `papers read --key 12 --record --extraction layout` |
 | `refs` | Works a paper cites (OpenAlex, else Semantic Scholar) | `papers refs 2601.00001 --max 50` |
-| `cited-by` | Works citing a paper | `papers cited-by 10.1234/abc --source s2` |
+| `cited-by` | Works citing a paper (`--since`, `--sort date\|cited`) | `papers cited-by 10.1234/abc --since 2025-01-01 --sort date` |
 | `bib` | Export registry entries as BibTeX or CSL-JSON | `papers bib 12 40 --format csl-json` |
 | `cite` | Number citations in Markdown by first appearance and print the reference list | `papers cite intro.md method.md --out build/` |
 | `stub` | Print, or `--write`, a paper note from the archive's template, for an arXiv id, a DOI, an OpenAlex work id (`openalex:W…`), or `--title` | `papers stub 2601.00001 --write` |
@@ -425,7 +425,7 @@ Every `search`, `fetch`, `refs` and `cited-by` appends one JSON line per query t
 | `at` | RFC 3339 UTC. |
 | `source` | `arxiv`, `crossref`, `openalex`, `dblp`, `s2` or `cinii`. |
 | `query` | The user's words, or the work for `refs` and `cited-by`. |
-| `params` | Source-specific options. `fetch`, `refs` and `cited-by` record `{"command": …}`. A DBLP search that ran on the SPARQL fallback records `fallback`. |
+| `params` | Source-specific options. `fetch`, `refs` and `cited-by` record `{"command": …}`; `cited-by` also records `since`, `since_applied` and `sort`. A DBLP search that ran on the SPARQL fallback records `fallback`. |
 | `results[].id` | Source-prefixed: `arxiv:IDvN`, `doi:…`, `openalex:W…`, `dblp:…`, `s2:…` or `cinii:…`. |
 | `seen` | Archive keys (registry or notes) among the results. |
 

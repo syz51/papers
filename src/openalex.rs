@@ -85,6 +85,8 @@ struct RawWork {
     abstract_inverted_index: Option<BTreeMap<String, Vec<usize>>>,
     #[serde(default)]
     referenced_works: Vec<String>,
+    #[serde(default)]
+    cited_by_count: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -164,6 +166,9 @@ pub struct Work {
     /// Short ids of the works this one cites, in OpenAlex's order.
     #[serde(skip)]
     pub referenced_works: Vec<String>,
+    /// Number of works citing this one, when OpenAlex reports it.
+    #[serde(skip)]
+    pub cited_by_count: Option<u64>,
 }
 
 /// `W123` from `https://openalex.org/W123` or `W123`.
@@ -197,6 +202,7 @@ impl From<RawWork> for Work {
                 .iter()
                 .map(|r| short_id(r).to_owned())
                 .collect(),
+            cited_by_count: w.cited_by_count,
             doi: w.doi.as_deref().and_then(Doi::parse),
             title: w
                 .title
@@ -358,9 +364,26 @@ impl<'a> Client<'a> {
         self.paged(&url, max, false)
     }
 
-    /// Works matching a filter such as `cites:W1` or `openalex:W1|W2`.
-    pub fn list(&self, filter: &str, max: usize) -> Result<(Option<u64>, Vec<Work>), String> {
-        let url = format!("{}?filter={}", self.endpoint, encode(filter, b":|"));
+    /// Builds the base URL for a filtered list request, preserving OpenAlex
+    /// filter operators (`:`, `|`, `,`) and an optional `sort` expression.
+    pub fn list_url(&self, filter: &str, sort: Option<&str>) -> String {
+        let mut url = format!("{}?filter={}", self.endpoint, encode(filter, b":|,"));
+        if let Some(sort) = sort {
+            url += &format!("&sort={}", encode(sort, b":"));
+        }
+        url
+    }
+
+    /// Works matching a filter such as `cites:W1`, `cites:W1,from_publication_date:2025-01-01`,
+    /// or `openalex:W1|W2`, optionally ordered by an OpenAlex sort expression such as
+    /// `publication_date:desc` or `cited_by_count:desc`.
+    pub fn list(
+        &self,
+        filter: &str,
+        sort: Option<&str>,
+        max: usize,
+    ) -> Result<(Option<u64>, Vec<Work>), String> {
+        let url = self.list_url(filter, sort);
         self.paged(&url, max, true)
     }
 
@@ -546,5 +569,30 @@ mod tests {
         ] {
             assert_eq!(parse_id(input), None, "{input}");
         }
+    }
+
+    #[test]
+    fn list_url_preserves_multi_filter_commas_and_optional_sort() {
+        let http = Http::new();
+        let client = Client::at(&http, "https://api.openalex.org/works");
+        assert_eq!(
+            client.list_url("cites:W4415797292", None),
+            "https://api.openalex.org/works?filter=cites:W4415797292"
+        );
+        assert_eq!(
+            client.list_url(
+                "cites:W4415797292,from_publication_date:2025-01-01",
+                Some("publication_date:desc"),
+            ),
+            "https://api.openalex.org/works?filter=cites:W4415797292,from_publication_date:2025-01-01&sort=publication_date:desc"
+        );
+        assert_eq!(
+            client.list_url("cites:W4415797292", Some("cited_by_count:desc")),
+            "https://api.openalex.org/works?filter=cites:W4415797292&sort=cited_by_count:desc"
+        );
+        assert_eq!(
+            client.list_url("openalex:W1|W2", None),
+            "https://api.openalex.org/works?filter=openalex:W1|W2"
+        );
     }
 }

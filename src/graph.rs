@@ -2,6 +2,7 @@
 //! (`cited-by`), from OpenAlex (`referenced_works`, the `cites:` filter) with
 //! Semantic Scholar as the fallback.
 
+use jiff::civil::Date;
 use serde::Deserialize;
 
 use crate::http::{Get, Http, encode};
@@ -14,18 +15,55 @@ const OR_LIMIT: usize = 100;
 const S2_PAPER: &str = "https://api.semanticscholar.org/graph/v1/paper";
 const S2_HOST: &str = "api.semanticscholar.org";
 const S2_GRAPH_FIELDS: &str = "title,year,authors,venue,externalIds,url";
+const S2_CITED_BY_FIELDS: &str =
+    "title,year,authors,venue,externalIds,url,publicationDate,citationCount";
+/// Maximum raw Semantic Scholar citation rows scanned when filtering or sorting
+/// client-side (matches the CLI `--max` cap of 1000).
+const S2_SCAN_LIMIT: usize = 1000;
+
+/// Sort order for `papers cited-by`, always descending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum CitedBySort {
+    /// Publication date, newest first.
+    Date,
+    /// Citation count, most cited first.
+    Cited,
+}
+
+impl CitedBySort {
+    pub fn name(self) -> &'static str {
+        match self {
+            CitedBySort::Date => "date",
+            CitedBySort::Cited => "cited",
+        }
+    }
+
+    fn openalex_param(self) -> &'static str {
+        match self {
+            CitedBySort::Date => "publication_date:desc",
+            CitedBySort::Cited => "cited_by_count:desc",
+        }
+    }
+}
+
+/// Optional date filter and sort order for `cited-by`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CitedByOptions {
+    pub since: Option<Date>,
+    pub sort: Option<CitedBySort>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     Refs,
-    CitedBy,
+    CitedBy(CitedByOptions),
 }
 
 impl Direction {
     pub fn command(self) -> &'static str {
         match self {
             Direction::Refs => "refs",
-            Direction::CitedBy => "cited-by",
+            Direction::CitedBy(_) => "cited-by",
         }
     }
 }
@@ -86,9 +124,30 @@ pub fn links(
     source: GraphSource,
     max: usize,
 ) -> Result<Links, String> {
+    links_with(http, None, S2_PAPER, work, direction, source, max)
+}
+
+fn links_with(
+    http: &Http,
+    openalex_endpoint: Option<&str>,
+    s2_paper: &str,
+    work: &Work,
+    direction: Direction,
+    source: GraphSource,
+    max: usize,
+) -> Result<Links, String> {
     let mut s2_id = work.s2_id();
     if source != GraphSource::S2 {
-        let client = openalex::Client::new(http);
+        #[cfg(test)]
+        let client = match openalex_endpoint {
+            Some(ep) => openalex::Client::at(http, ep),
+            None => openalex::Client::new(http),
+        };
+        #[cfg(not(test))]
+        let client = {
+            let _ = openalex_endpoint;
+            openalex::Client::new(http)
+        };
         let found = match work {
             Work::OpenAlex(id) => client.by_id(id)?,
             Work::Ref(Ref::Doi(doi)) => client.by_doi(doi)?,
@@ -104,7 +163,12 @@ pub fn links(
                     s2_id = w.doi.as_ref().map(|d| format!("DOI:{d}"));
                 }
                 let page = openalex_links(&client, &w, direction, max)?;
-                if !page.1.is_empty() || source == GraphSource::Openalex {
+                // When `--since` filtered a work that OpenAlex already knows has
+                // citations (or has no S2 identifier), 0 matches is a real empty
+                // filtered result rather than missing links in OpenAlex.
+                let filtered_empty = matches!(direction, Direction::CitedBy(opts) if opts.since.is_some())
+                    && (w.cited_by_count.is_some_and(|n| n > 0) || s2_id.is_none());
+                if !page.1.is_empty() || source == GraphSource::Openalex || filtered_empty {
                     return Ok(Links {
                         source: "openalex",
                         work: w.id,
@@ -126,7 +190,7 @@ pub fn links(
         }
     }
     let id = s2_id.ok_or("Semantic Scholar needs a DOI or arXiv id for this work")?;
-    let page = s2_links(http, &id, direction, max)?;
+    let page = s2_links_at(http, s2_paper, &id, direction, max)?;
     Ok(Links {
         source: "s2",
         work: id,
@@ -137,7 +201,14 @@ pub fn links(
 fn what(direction: Direction) -> &'static str {
     match direction {
         Direction::Refs => "references",
-        Direction::CitedBy => "citing works",
+        Direction::CitedBy(_) => "citing works",
+    }
+}
+
+fn cited_by_filter(work_id: &str, since: Option<Date>) -> String {
+    match since {
+        Some(date) => format!("cites:{work_id},from_publication_date:{date}"),
+        None => format!("cites:{work_id}"),
     }
 }
 
@@ -148,8 +219,10 @@ fn openalex_links(
     max: usize,
 ) -> Result<Page, String> {
     match direction {
-        Direction::CitedBy => {
-            let (total, works) = client.list(&format!("cites:{}", w.id), max)?;
+        Direction::CitedBy(opts) => {
+            let filter = cited_by_filter(&w.id, opts.since);
+            let sort = opts.sort.map(CitedBySort::openalex_param);
+            let (total, works) = client.list(&filter, sort, max)?;
             Ok((total, works.into_iter().map(Hit::from).collect()))
         }
         Direction::Refs => {
@@ -157,7 +230,8 @@ fn openalex_links(
             let mut works: Vec<openalex::Work> = Vec::new();
             for chunk in wanted.chunks(OR_LIMIT) {
                 let ids: Vec<&str> = chunk.iter().map(|s| s.as_str()).collect();
-                let (_, got) = client.list(&format!("openalex:{}", ids.join("|")), chunk.len())?;
+                let (_, got) =
+                    client.list(&format!("openalex:{}", ids.join("|")), None, chunk.len())?;
                 works.extend(got);
             }
             // Keep OpenAlex's reference order; the filter returns its own order.
@@ -185,12 +259,45 @@ struct S2Link {
     citing: Option<serde_json::Value>,
 }
 
-/// Parses one page of `/references` or `/citations`; links to papers Semantic
-/// Scholar could not resolve (no paper id) are dropped.
-pub fn parse_s2_links(json: &str) -> Result<(Vec<Hit>, Option<u64>), String> {
+#[derive(Debug, Clone)]
+struct S2Entry {
+    hit: Hit,
+    /// `YYYY-MM-DD` from S2's `publicationDate`, when present and valid.
+    publication_date: Option<Date>,
+    /// Citation count from S2's `citationCount`, when present.
+    citation_count: Option<u64>,
+}
+
+impl S2Entry {
+    /// True when the work was published on or after `since`: compares exact
+    /// `publicationDate` when present, falling back to `year` when absent.
+    fn on_or_after(&self, since: Date) -> bool {
+        match self.publication_date {
+            Some(date) => date >= since,
+            None => self.hit.year.is_some_and(|y| y >= i64::from(since.year())),
+        }
+    }
+
+    fn date_sort_key(&self) -> (Option<i64>, Option<Date>) {
+        let year = self
+            .publication_date
+            .map(|d| i64::from(d.year()))
+            .or(self.hit.year);
+        (year, self.publication_date)
+    }
+}
+
+fn sort_s2_entries(entries: &mut [S2Entry], sort: CitedBySort) {
+    match sort {
+        CitedBySort::Date => entries.sort_by_key(|a| std::cmp::Reverse(a.date_sort_key())),
+        CitedBySort::Cited => entries.sort_by_key(|a| std::cmp::Reverse(a.citation_count)),
+    }
+}
+
+fn parse_s2_entries(json: &str) -> Result<(Vec<S2Entry>, Option<u64>), String> {
     let page: S2LinkPage =
         serde_json::from_str(json).map_err(|e| format!("invalid Semantic Scholar JSON: {e}"))?;
-    let mut hits = Vec::new();
+    let mut entries = Vec::new();
     for link in page.data {
         let Some(paper) = link.cited.or(link.citing) else {
             continue;
@@ -198,25 +305,61 @@ pub fn parse_s2_links(json: &str) -> Result<(Vec<Hit>, Option<u64>), String> {
         if paper.get("paperId").is_none_or(serde_json::Value::is_null) {
             continue;
         }
+        let publication_date = paper
+            .get("publicationDate")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| s.parse::<Date>().ok());
+        let citation_count = paper
+            .get("citationCount")
+            .and_then(serde_json::Value::as_u64);
         let one = serde_json::json!({"total": null, "data": [paper]}).to_string();
-        hits.extend(sources::parse_s2(&one)?.1);
+        for hit in sources::parse_s2(&one)?.1 {
+            entries.push(S2Entry {
+                hit,
+                publication_date,
+                citation_count,
+            });
+        }
     }
-    Ok((hits, page.next))
+    Ok((entries, page.next))
 }
 
-fn s2_links(http: &Http, id: &str, direction: Direction, max: usize) -> Result<Page, String> {
-    let endpoint = match direction {
-        Direction::Refs => "references",
-        Direction::CitedBy => "citations",
+/// Parses one page of `/references` or `/citations`; links to papers Semantic
+/// Scholar could not resolve (no paper id) are dropped.
+#[cfg(test)]
+pub fn parse_s2_links(json: &str) -> Result<(Vec<Hit>, Option<u64>), String> {
+    let (entries, next) = parse_s2_entries(json)?;
+    Ok((entries.into_iter().map(|e| e.hit).collect(), next))
+}
+
+fn s2_links_at(
+    http: &Http,
+    s2_paper: &str,
+    id: &str,
+    direction: Direction,
+    max: usize,
+) -> Result<Page, String> {
+    let (endpoint, fields, opts) = match direction {
+        Direction::Refs => ("references", S2_GRAPH_FIELDS, None),
+        Direction::CitedBy(opts) => ("citations", S2_CITED_BY_FIELDS, Some(opts)),
     };
     let headers = sources::s2_headers();
-    let mut hits = Vec::new();
+    let encoded_id = encode(id, b":/");
+    let mut entries: Vec<S2Entry> = Vec::new();
     let mut offset = 0u64;
-    while hits.len() < max {
-        let limit = (max - hits.len()).min(100);
+    let scan_cap = S2_SCAN_LIMIT.max(max) as u64;
+    loop {
+        let limit = match opts {
+            // Fixed 100-item raw pages for cited-by so cached pages are reused
+            // cleanly across different --since/--sort/--max runs.
+            Some(_) => 100,
+            None => (max.saturating_sub(entries.len())).min(100),
+        };
+        if limit == 0 {
+            break;
+        }
         let url = format!(
-            "{S2_PAPER}/{}/{endpoint}?fields={S2_GRAPH_FIELDS}&offset={offset}&limit={limit}",
-            encode(id, b":/")
+            "{s2_paper}/{encoded_id}/{endpoint}?fields={fields}&offset={offset}&limit={limit}"
         );
         let reply = http.get(&Get {
             headers: &headers,
@@ -226,20 +369,67 @@ fn s2_links(http: &Http, id: &str, direction: Direction, max: usize) -> Result<P
         if reply.status == 404 {
             return Err(format!("Semantic Scholar has no paper {id}"));
         }
-        let (got, next) = parse_s2_links(&reply.text())?;
-        hits.extend(got);
+        let (got, next) = parse_s2_entries(&reply.text())?;
+        if let Some(since) = opts.and_then(|o| o.since) {
+            entries.extend(got.into_iter().filter(|e| e.on_or_after(since)));
+        } else {
+            entries.extend(got);
+        }
+        let sorting = opts.is_some_and(|o| o.sort.is_some());
+        if !sorting && entries.len() >= max {
+            break;
+        }
         match next {
-            Some(n) if n > offset => offset = n,
+            Some(n) if n > offset && (opts.is_none() || n < scan_cap) => offset = n,
             _ => break,
         }
     }
-    hits.truncate(max);
-    Ok((None, hits))
+    if let Some(sort) = opts.and_then(|o| o.sort) {
+        sort_s2_entries(&mut entries, sort);
+    }
+    entries.truncate(max);
+    Ok((None, entries.into_iter().map(|e| e.hit).collect()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http;
+
+    fn date(s: &str) -> Date {
+        s.parse().unwrap()
+    }
+
+    fn oa_work_json(id: &str, cited_by_count: u64) -> String {
+        format!(
+            r#"{{"id":"https://openalex.org/{id}","doi":"https://doi.org/10.5555/anchor","title":"Anchor Work","publication_year":2024,"cited_by_count":{cited_by_count}}}"#
+        )
+    }
+
+    fn oa_list_json(count: u64, items: &[(&str, &str, i64)]) -> String {
+        let rows: Vec<String> = items
+            .iter()
+            .map(|(id, title, year)| {
+                format!(
+                    r#"{{"id":"https://openalex.org/{id}","title":"{title}","publication_year":{year}}}"#
+                )
+            })
+            .collect();
+        format!(
+            r#"{{"meta":{{"count":{count}}},"results":[{}]}}"#,
+            rows.join(",")
+        )
+    }
+
+    fn temp_cache_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "papers-graph-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
 
     #[test]
     fn parses_work_arguments() {
@@ -278,5 +468,318 @@ mod tests {
         assert_eq!(hits[0].id, "s2:a1");
         assert_eq!(hits[0].doi.as_deref(), Some("10.1234/w"));
         assert_eq!(hits[1].arxiv.as_deref(), Some("2601.00001"));
+    }
+
+    #[test]
+    fn openalex_cited_by_builds_filter_sort_urls_and_isolates_cache() {
+        let ok =
+            |body: String| http::response("200 OK", &["Content-Type: application/json"], &body);
+        let (base, server) = http::serve(vec![
+            // Lookup of W4415797292 (cached across all 4 queries below).
+            ok(oa_work_json("W4415797292", 537)),
+            // 1. Default (no --since, no --sort).
+            ok(oa_list_json(537, &[("W10", "Most Cited 2024", 2024)])),
+            // 2. --since 2025-01-01 (default sort).
+            ok(oa_list_json(512, &[("W20", "Most Cited 2025", 2025)])),
+            // 3. --since 2025-01-01 --sort date.
+            ok(oa_list_json(512, &[("W30", "Newest 2026", 2026)])),
+            // 4. --sort cited (explicit).
+            ok(oa_list_json(537, &[("W40", "Explicit Cited", 2024)])),
+        ]);
+        let oa_endpoint = format!("{base}/works");
+        let cache_dir = temp_cache_dir("oa-cache");
+        let http = Http::new().with_cache(http::Cache {
+            dir: cache_dir.clone(),
+            refresh: false,
+        });
+        let work = Work::OpenAlex("W4415797292".into());
+        let run = |opts: CitedByOptions| {
+            links_with(
+                &http,
+                Some(&oa_endpoint),
+                "http://127.0.0.1:9/unused",
+                &work,
+                Direction::CitedBy(opts),
+                GraphSource::Openalex,
+                5,
+            )
+            .unwrap()
+        };
+
+        let r_default = run(CitedByOptions::default());
+        let r_since = run(CitedByOptions {
+            since: Some(date("2025-01-01")),
+            sort: None,
+        });
+        let r_since_date = run(CitedByOptions {
+            since: Some(date("2025-01-01")),
+            sort: Some(CitedBySort::Date),
+        });
+        let r_cited = run(CitedByOptions {
+            since: None,
+            sort: Some(CitedBySort::Cited),
+        });
+
+        assert_eq!(r_default.page.0, Some(537));
+        assert_eq!(r_default.page.1[0].id, "openalex:W10");
+        assert_eq!(r_since.page.0, Some(512));
+        assert_eq!(r_since.page.1[0].id, "openalex:W20");
+        assert_eq!(r_since_date.page.0, Some(512));
+        assert_eq!(r_since_date.page.1[0].id, "openalex:W30");
+        assert_eq!(r_cited.page.0, Some(537));
+        assert_eq!(r_cited.page.1[0].id, "openalex:W40");
+
+        // Re-running every combination hits the cache (server only expects 5 requests).
+        assert_eq!(run(CitedByOptions::default()).page.1[0].id, "openalex:W10");
+        assert_eq!(
+            run(CitedByOptions {
+                since: Some(date("2025-01-01")),
+                sort: None,
+            })
+            .page
+            .1[0]
+                .id,
+            "openalex:W20"
+        );
+        assert_eq!(
+            run(CitedByOptions {
+                since: Some(date("2025-01-01")),
+                sort: Some(CitedBySort::Date),
+            })
+            .page
+            .1[0]
+                .id,
+            "openalex:W30"
+        );
+        assert_eq!(
+            run(CitedByOptions {
+                since: None,
+                sort: Some(CitedBySort::Cited),
+            })
+            .page
+            .1[0]
+                .id,
+            "openalex:W40"
+        );
+
+        let heads = server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        assert_eq!(heads.len(), 5);
+        assert!(
+            heads[1].starts_with("GET /works?filter=cites:W4415797292&per_page=5&page=1 "),
+            "{}",
+            heads[1]
+        );
+        assert!(
+            heads[2].starts_with(
+                "GET /works?filter=cites:W4415797292,from_publication_date:2025-01-01&per_page=5&page=1 "
+            ),
+            "{}",
+            heads[2]
+        );
+        assert!(
+            heads[3].starts_with(
+                "GET /works?filter=cites:W4415797292,from_publication_date:2025-01-01&sort=publication_date:desc&per_page=5&page=1 "
+            ),
+            "{}",
+            heads[3]
+        );
+        assert!(
+            heads[4].starts_with(
+                "GET /works?filter=cites:W4415797292&sort=cited_by_count:desc&per_page=5&page=1 "
+            ),
+            "{}",
+            heads[4]
+        );
+    }
+
+    #[test]
+    fn openalex_filtered_empty_does_not_fall_back_when_work_has_citations() {
+        let ok =
+            |body: String| http::response("200 OK", &["Content-Type: application/json"], &body);
+        let (base, server) =
+            http::serve(vec![ok(oa_work_json("W42", 12)), ok(oa_list_json(0, &[]))]);
+        let oa_endpoint = format!("{base}/works");
+        let work = Work::parse("10.5555/anchor").unwrap();
+        let got = links_with(
+            &Http::new(),
+            Some(&oa_endpoint),
+            "http://127.0.0.1:9/unused",
+            &work,
+            Direction::CitedBy(CitedByOptions {
+                since: Some(date("2026-12-01")),
+                sort: Some(CitedBySort::Date),
+            }),
+            GraphSource::Auto,
+            5,
+        )
+        .unwrap();
+        assert_eq!(got.source, "openalex");
+        assert_eq!(got.page.0, Some(0));
+        assert!(got.page.1.is_empty());
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn s2_cited_by_filters_sorts_and_reuses_cached_raw_pages() {
+        // Two raw S2 pages served ONCE; subsequent queries with different
+        // --since and --sort options reuse the exact cached raw pages without
+        // leaking each other's filtered/sorted output.
+        let page1 = r#"{"offset":0,"next":4,"data":[
+          {"citingPaper":{"paperId":"old24","title":"Old 2024","year":2024,"publicationDate":"2024-11-20","citationCount":90,"authors":[]}},
+          {"citingPaper":{"paperId":"early25","title":"Early 2025","year":2025,"publicationDate":"2025-02-10","citationCount":40,"authors":[]}},
+          {"citingPaper":{"paperId":"nodate25","title":"Undated 2025","year":2025,"publicationDate":null,"citationCount":5,"authors":[]}},
+          {"citingPaper":{"paperId":"nullall","title":"No Date Or Count","year":null,"publicationDate":null,"citationCount":null,"authors":[]}}
+        ]}"#;
+        let page2 = r#"{"offset":4,"next":null,"data":[
+          {"citingPaper":{"paperId":"late25","title":"Late 2025","year":2025,"publicationDate":"2025-08-15","citationCount":12,"authors":[]}},
+          {"citingPaper":{"paperId":"new26","title":"New 2026","year":2026,"publicationDate":"2026-03-01","citationCount":40,"authors":[]}}
+        ]}"#;
+        let ok = |body: &str| http::response("200 OK", &["Content-Type: application/json"], body);
+        let (base, server) = http::serve(vec![ok(page1), ok(page2)]);
+        let s2_paper = format!("{base}/paper");
+        let cache_dir = temp_cache_dir("s2-cache");
+        let http = Http::new().with_cache(http::Cache {
+            dir: cache_dir.clone(),
+            refresh: false,
+        });
+        let work = Work::parse("10.1234/anchor").unwrap();
+        let ids = |opts: CitedByOptions, max: usize| -> Vec<String> {
+            let got = links_with(
+                &http,
+                Some("http://127.0.0.1:9/unused"),
+                &s2_paper,
+                &work,
+                Direction::CitedBy(opts),
+                GraphSource::S2,
+                max,
+            )
+            .unwrap();
+            assert_eq!(got.source, "s2");
+            assert_eq!(got.page.0, None);
+            got.page.1.into_iter().map(|h| h.id).collect()
+        };
+
+        // 1. --sort date scans both pages, ranks newest first (undated 2025
+        //    after dated 2025 and before 2024; undated/no-year last).
+        assert_eq!(
+            ids(
+                CitedByOptions {
+                    since: None,
+                    sort: Some(CitedBySort::Date),
+                },
+                10,
+            ),
+            [
+                "s2:new26",
+                "s2:late25",
+                "s2:early25",
+                "s2:nodate25",
+                "s2:old24",
+                "s2:nullall",
+            ]
+        );
+
+        // 2. Default order (no --since, no --sort) preserves raw S2 order and
+        //    truncates to max, reading straight from the cached raw page.
+        assert_eq!(
+            ids(CitedByOptions::default(), 3),
+            ["s2:old24", "s2:early25", "s2:nodate25"]
+        );
+
+        // 3. --since 2025-06-01 filters exact publicationDate (drops early25 &
+        //    old24 & nullall; keeps nodate25 via year fallback, late25, new26)
+        //    while preserving S2 order when --sort is omitted.
+        assert_eq!(
+            ids(
+                CitedByOptions {
+                    since: Some(date("2025-06-01")),
+                    sort: None,
+                },
+                10,
+            ),
+            ["s2:nodate25", "s2:late25", "s2:new26"]
+        );
+
+        // 4. --sort cited orders descending by citationCount, preserving S2
+        //    order on ties (early25 before new26, both 40) and putting None last.
+        assert_eq!(
+            ids(
+                CitedByOptions {
+                    since: None,
+                    sort: Some(CitedBySort::Cited),
+                },
+                10,
+            ),
+            [
+                "s2:old24",
+                "s2:early25",
+                "s2:new26",
+                "s2:late25",
+                "s2:nodate25",
+                "s2:nullall",
+            ]
+        );
+
+        // 5. Combined --since + --sort cited + --max 2 truncates after sort.
+        assert_eq!(
+            ids(
+                CitedByOptions {
+                    since: Some(date("2025-06-01")),
+                    sort: Some(CitedBySort::Cited),
+                },
+                2,
+            ),
+            ["s2:new26", "s2:late25"]
+        );
+
+        let heads = server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        // Only the 2 raw pages were ever requested from the server.
+        assert_eq!(heads.len(), 2);
+        assert!(
+            heads[0].contains(&format!(
+                "/paper/DOI:10.1234/anchor/citations?fields={S2_CITED_BY_FIELDS}&offset=0&limit=100 "
+            )),
+            "{}",
+            heads[0]
+        );
+        assert!(
+            heads[1].contains(&format!(
+                "/paper/DOI:10.1234/anchor/citations?fields={S2_CITED_BY_FIELDS}&offset=4&limit=100 "
+            )),
+            "{}",
+            heads[1]
+        );
+    }
+
+    #[test]
+    fn auto_fallback_from_missing_openalex_work_filters_and_sorts_on_s2() {
+        let s2_body = r#"{"offset":0,"next":null,"data":[
+          {"citingPaper":{"paperId":"a","title":"Earlier","year":2024,"publicationDate":"2024-05-01","citationCount":50,"authors":[]}},
+          {"citingPaper":{"paperId":"b","title":"Later","year":2025,"publicationDate":"2025-09-10","citationCount":3,"authors":[]}}
+        ]}"#;
+        let (base, server) = http::serve(vec![
+            http::response("404 Not Found", &[], ""),
+            http::response("200 OK", &["Content-Type: application/json"], s2_body),
+        ]);
+        let work = Work::parse("10.1234/missing").unwrap();
+        let got = links_with(
+            &Http::new(),
+            Some(&format!("{base}/works")),
+            &format!("{base}/paper"),
+            &work,
+            Direction::CitedBy(CitedByOptions {
+                since: Some(date("2025-01-01")),
+                sort: Some(CitedBySort::Date),
+            }),
+            GraphSource::Auto,
+            10,
+        )
+        .unwrap();
+        assert_eq!(got.source, "s2");
+        assert_eq!(got.page.1.len(), 1);
+        assert_eq!(got.page.1[0].id, "s2:b");
+        assert_eq!(server.join().unwrap().len(), 2);
     }
 }

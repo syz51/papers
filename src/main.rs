@@ -224,6 +224,13 @@ enum Command {
     CitedBy {
         #[command(flatten)]
         args: GraphArgs,
+        /// Only citing works published on or after this date (YYYY-MM-DD).
+        #[arg(long, value_name = "YYYY-MM-DD", value_parser = parse_date)]
+        since: Option<Date>,
+        /// Order of citing works, always descending (default: source default,
+        /// citation count on OpenAlex).
+        #[arg(long, value_enum)]
+        sort: Option<graph::CitedBySort>,
     },
     /// Export registry entries as BibTeX or CSL-JSON, with stable citation keys.
     Bib {
@@ -1165,7 +1172,12 @@ fn main() -> ExitCode {
             json,
         } => seen(&config, reference.as_deref(), title.as_deref(), json),
         Command::Refs { args } => citations(&http, &config, graph::Direction::Refs, &args),
-        Command::CitedBy { args } => citations(&http, &config, graph::Direction::CitedBy, &args),
+        Command::CitedBy { args, since, sort } => citations(
+            &http,
+            &config,
+            graph::Direction::CitedBy(graph::CitedByOptions { since, sort }),
+            &args,
+        ),
         Command::Bib { keys, format } => export_bib(&config, &keys, format),
         Command::Cite {
             docs,
@@ -2481,22 +2493,48 @@ fn citations(
         hits.len(),
         match direction {
             graph::Direction::Refs => "references",
-            graph::Direction::CitedBy => "citing works",
+            graph::Direction::CitedBy(_) => "citing works",
         },
         links.work,
         links.source
     );
     if out.log {
-        let params = serde_json::json!({
-            "command": direction.command(),
-            "work": links.work,
-            "max": args.max,
-            "total": links.page.0,
-        });
+        let params =
+            citations_log_params(direction, links.source, &links.work, args.max, links.page.0);
         let entry = searchlog::Entry::new(links.source, &args.reference, params, &found, &index);
         searchlog::append(&config.search_log, &[entry])?;
     }
     Ok(true)
+}
+
+/// The search-log `params` of a `refs` or `cited-by` lookup.
+fn citations_log_params(
+    direction: graph::Direction,
+    source: &str,
+    work: &str,
+    max: u16,
+    total: Option<u64>,
+) -> serde_json::Value {
+    match direction {
+        graph::Direction::Refs => serde_json::json!({
+            "command": direction.command(),
+            "work": work,
+            "max": max,
+            "total": total,
+        }),
+        graph::Direction::CitedBy(opts) => serde_json::json!({
+            "command": direction.command(),
+            "work": work,
+            "max": max,
+            "since": opts.since.map(|d| d.to_string()),
+            "since_applied": match source {
+                "openalex" => "server, publication date",
+                _ => "client, publication date",
+            },
+            "sort": opts.sort.map(graph::CitedBySort::name),
+            "total": total,
+        }),
+    }
 }
 
 /// A search or citation result as printed; a result the archive holds starts
@@ -4203,6 +4241,133 @@ mod tests {
         let api = source_log_params(sources::Source::Dblp, 5, None, Some(3), None);
         assert!(api.get("fallback").is_none());
         assert_eq!(api["total"], 3);
+    }
+
+    #[test]
+    fn parses_cited_by_since_and_sort_and_keeps_refs_clean() {
+        let cli = Cli::try_parse_from([
+            "papers",
+            "cited-by",
+            "2406.16964",
+            "--since",
+            "2025-01-01",
+            "--sort",
+            "date",
+            "--max",
+            "25",
+        ])
+        .unwrap();
+        let Command::CitedBy { args, since, sort } = cli.command else {
+            panic!("expected cited-by");
+        };
+        assert_eq!(args.reference, "2406.16964");
+        assert_eq!(args.max, 25);
+        assert_eq!(since, Date::new(2025, 1, 1).ok());
+        assert_eq!(sort, Some(graph::CitedBySort::Date));
+
+        let cited = Cli::try_parse_from(["papers", "cited-by", "W123", "--sort", "cited"]).unwrap();
+        assert!(matches!(
+            cited.command,
+            Command::CitedBy {
+                since: None,
+                sort: Some(graph::CitedBySort::Cited),
+                ..
+            }
+        ));
+
+        let default = Cli::try_parse_from(["papers", "cited-by", "W123"]).unwrap();
+        assert!(matches!(
+            default.command,
+            Command::CitedBy {
+                since: None,
+                sort: None,
+                ..
+            }
+        ));
+
+        // --sort relevance is out of scope and must be rejected.
+        assert!(
+            Cli::try_parse_from(["papers", "cited-by", "W123", "--sort", "relevance"]).is_err()
+        );
+        // Invalid --since dates are rejected like `papers search`.
+        for bad in ["2025-1-1", "2025-13-01", "2025-02-29", "2025", "not-a-date"] {
+            assert!(
+                Cli::try_parse_from(["papers", "cited-by", "W123", "--since", bad]).is_err(),
+                "{bad}"
+            );
+        }
+        // `papers refs` does not accept --since or --sort.
+        assert!(Cli::try_parse_from(["papers", "refs", "W123", "--since", "2025-01-01"]).is_err());
+        assert!(Cli::try_parse_from(["papers", "refs", "W123", "--sort", "date"]).is_err());
+    }
+
+    #[test]
+    fn citations_log_params_record_since_since_applied_and_sort_for_cited_by() {
+        let oa = citations_log_params(
+            graph::Direction::CitedBy(graph::CitedByOptions {
+                since: Date::new(2025, 1, 1).ok(),
+                sort: Some(graph::CitedBySort::Date),
+            }),
+            "openalex",
+            "W4415797292",
+            20,
+            Some(512),
+        );
+        assert_eq!(oa["command"], "cited-by");
+        assert_eq!(oa["work"], "W4415797292");
+        assert_eq!(oa["max"], 20);
+        assert_eq!(oa["since"], "2025-01-01");
+        assert_eq!(oa["since_applied"], "server, publication date");
+        assert_eq!(oa["sort"], "date");
+        assert_eq!(oa["total"], 512);
+
+        let s2 = citations_log_params(
+            graph::Direction::CitedBy(graph::CitedByOptions {
+                since: None,
+                sort: Some(graph::CitedBySort::Cited),
+            }),
+            "s2",
+            "ARXIV:2406.16964",
+            10,
+            None,
+        );
+        assert_eq!(s2["command"], "cited-by");
+        assert_eq!(s2["since"], serde_json::Value::Null);
+        assert_eq!(s2["since_applied"], "client, publication date");
+        assert_eq!(s2["sort"], "cited");
+        assert_eq!(s2["total"], serde_json::Value::Null);
+
+        let s2_default = citations_log_params(
+            graph::Direction::CitedBy(graph::CitedByOptions::default()),
+            "s2",
+            "DOI:10.1234/x",
+            100,
+            None,
+        );
+        assert_eq!(s2_default["sort"], serde_json::Value::Null);
+        assert_eq!(s2_default["since"], serde_json::Value::Null);
+        assert_eq!(s2_default["since_applied"], "client, publication date");
+
+        // `refs` keeps its existing shape without since/sort keys.
+        let refs = citations_log_params(graph::Direction::Refs, "openalex", "W1", 50, Some(30));
+        assert_eq!(refs["command"], "refs");
+        assert!(refs.get("since").is_none());
+        assert!(refs.get("since_applied").is_none());
+        assert!(refs.get("sort").is_none());
+
+        // Serializes cleanly as an `rf.search/1` JSONL record.
+        let entry =
+            searchlog::Entry::new("openalex", "2406.16964", oa, &[], &seen::Index::default());
+        let parsed: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&entry).unwrap()).unwrap();
+        assert_eq!(parsed["schema"], "rf.search/1");
+        assert_eq!(parsed["source"], "openalex");
+        assert_eq!(parsed["params"]["since"], "2025-01-01");
+        assert_eq!(
+            parsed["params"]["since_applied"],
+            "server, publication date"
+        );
+        assert_eq!(parsed["params"]["sort"], "date");
     }
 
     #[test]
