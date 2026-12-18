@@ -53,7 +53,7 @@ papers cite intro.md method.md --out build/
 ```yaml
 - name: Check reference registry
   run: |
-    version="0.19.3"
+    version="0.19.4"
     archive="papers-${version}-x86_64-unknown-linux-gnu.tar.gz"
     mkdir -p "$RUNNER_TEMP/papers"
     curl -fsSL -o "$RUNNER_TEMP/papers/${archive}" "https://github.com/syz51/papers/releases/download/v${version}/${archive}"

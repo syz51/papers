@@ -1,6 +1,6 @@
 [package]
 name = "papers"
-version = "0.19.3"
+version = "0.19.4"
 edition = "2024"
 rust-version = "1.89"
 description = "Literature CLI for agent-driven research: arXiv, Crossref and OpenAlex metadata, a reference registry, open-access reading, and metadata verification"
