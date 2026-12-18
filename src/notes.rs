@@ -298,10 +298,18 @@ pub fn stub_fields(fields: &StubFields, template: &str, added: &str) -> Result<S
             }
             "venue" => yaml_scalar(&fields.venue, false),
             "url" => fields.url.clone(),
-            "openalex" if let Some(id) = &fields.openalex => {
-                has_openalex = true;
-                id.clone()
-            }
+            "openalex" => match &fields.openalex {
+                Some(id) => {
+                    has_openalex = true;
+                    id.clone()
+                }
+                None => {
+                    let placeholder = empty_like(example);
+                    let line = format!("{field}: {placeholder}");
+                    let _ = writeln!(out, "{line:<35} # TODO: {hint}");
+                    continue;
+                }
+            },
             "added" => added.to_owned(),
             _ => {
                 let placeholder = empty_like(example);

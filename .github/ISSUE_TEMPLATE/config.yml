@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/syz51/papers/security/advisories/new
+    about: Report it privately, not in an issue.
+  - name: Documentation
+    url: https://github.com/syz51/papers/blob/main/README.md
+    about: Commands, configuration, schemas, sources, and interface contracts.

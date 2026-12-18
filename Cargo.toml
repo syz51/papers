@@ -2,8 +2,10 @@
 name = "papers"
 version = "0.19.3"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.89"
 description = "Literature CLI for agent-driven research: arXiv, Crossref and OpenAlex metadata, a reference registry, open-access reading, and metadata verification"
+homepage = "https://github.com/syz51/papers"
+repository = "https://github.com/syz51/papers"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 keywords = ["research", "bibliography", "arxiv", "crossref", "openalex"]
@@ -11,7 +13,7 @@ categories = ["command-line-utilities"]
 publish = false
 
 [dependencies]
-claimcheck = { git = "https://github.com/syz51/claimcheck", rev = "65d0aa91ca84d677ea99833cd0c9ce81ea16b9cc" }
+claimcheck = { git = "https://github.com/syz51/claimcheck", rev = "017c493079692d7ba2ffed140502aea8d3526b2d" }
 clap = { version = "4.6.7", features = ["derive"] }
 headless_chrome = "1.0.22"
 jiff = "0.2.39"

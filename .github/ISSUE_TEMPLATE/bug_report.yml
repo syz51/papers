@@ -1,0 +1,53 @@
+name: Bug report
+description: Something in papers returns wrong metadata, extraction, verification, or exits with an error.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This repository is public. Use minimal synthetic excerpts or public metadata
+        identifiers rather than private documents or API keys. Report security problems
+        privately instead (see SECURITY.md).
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Metadata lookup / search (fetch, search, refs, cited-by)
+        - Registry (build, check, attach, record-pdfs, abstracts)
+        - Metadata verification (verify)
+        - Reading / PDF extraction (read, pdftotext, Docling, browser retry)
+        - Structure sidecars (structure)
+        - Paper cards (card)
+        - Export / citations (bib, cite, stub)
+        - Configuration / cache / rate limits
+        - Docs / packaging
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What command you ran, what you expected, and what papers printed.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproducer
+      description: Command, synthetic registry/note/catalogue snippet, and research.toml (redact any secrets).
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `papers --version`, or the commit you built.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: macOS 15 arm64 / Ubuntu 24.04 x86_64, rustc 1.99.1
