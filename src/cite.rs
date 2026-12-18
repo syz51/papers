@@ -475,8 +475,8 @@ mod tests {
     #[test]
     fn records_the_ipsj_guidance_and_access_date() {
         assert_eq!(IPSJ_ACCESSED, "2026-11-07");
-        let readme = include_str!("../README.md");
-        assert!(readme.contains(IPSJ_GUIDE) && readme.contains(IPSJ_ACCESSED));
+        let docs = include_str!("../docs/sources-and-citations.md");
+        assert!(docs.contains(IPSJ_GUIDE) && docs.contains(IPSJ_ACCESSED));
     }
 
     #[test]

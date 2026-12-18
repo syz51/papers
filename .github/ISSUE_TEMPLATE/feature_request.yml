@@ -1,0 +1,29 @@
+name: Feature request
+description: Propose a new data source, registry check, export format, or CLI improvement.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check [README.md](https://github.com/syz51/papers/blob/main/README.md) and
+        [docs/interfaces.md](https://github.com/syz51/papers/blob/main/docs/interfaces.md)
+        first to see existing commands and schema contracts.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What literature-management or verification gap gets in your way today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: The change you would like, including any subcommand, rule, config key, or CLI flag.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: Other approaches or workarounds you considered.

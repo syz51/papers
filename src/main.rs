@@ -2135,21 +2135,24 @@ fn fetch(
             continue;
         }
         let result = match reference {
-            Err(_) if let Some(id) = openalex::parse_id(input) => {
-                match openalex::Client::new(http).by_id(&id) {
-                    Ok(Some(w)) => {
-                        print_work(&index, &w, None, with_abstract, json);
-                        logged.push((input.clone(), "openalex", vec![work_found(&w)]));
-                        Ok(())
+            Err(message) => {
+                if let Some(id) = openalex::parse_id(input) {
+                    match openalex::Client::new(http).by_id(&id) {
+                        Ok(Some(w)) => {
+                            print_work(&index, &w, None, with_abstract, json);
+                            logged.push((input.clone(), "openalex", vec![work_found(&w)]));
+                            Ok(())
+                        }
+                        Ok(None) => {
+                            logged.push((input.clone(), "openalex", Vec::new()));
+                            Err(format!("not found: OpenAlex has no work {id}"))
+                        }
+                        Err(e) => Err(e),
                     }
-                    Ok(None) => {
-                        logged.push((input.clone(), "openalex", Vec::new()));
-                        Err(format!("not found: OpenAlex has no work {id}"))
-                    }
-                    Err(e) => Err(e),
+                } else {
+                    Err(message)
                 }
             }
-            Err(message) => Err(message),
             Ok(Ref::Arxiv(_)) => match looked_up.next().expect("one result per arXiv id") {
                 Ok(paper) => {
                     let note = paper_note(&index, &paper);

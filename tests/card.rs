@@ -228,7 +228,7 @@ fn a_card_keeps_checked_items_and_counts_the_dropped() {
     assert_eq!(card["text"]["path"], "sources/text/4.txt");
     assert_eq!(card["text"]["sha256"], sha256(TEXT.as_bytes()));
     assert_eq!(card["model"], "gemini-4-neon");
-    assert_eq!(card["checker"], "claimcheck 0.10.0");
+    assert_eq!(card["checker"], "claimcheck 0.16.3");
     assert_eq!(card["usage"]["input_tokens"], 1110);
     assert_eq!(card["usage"]["output_tokens"], 500);
     assert!(card["usage"].get("cost_usd").is_none());

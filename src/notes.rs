@@ -272,8 +272,8 @@ pub fn stub_fields(fields: &StubFields, template: &str, added: &str) -> Result<S
             out.push('\n');
             continue;
         };
-        let value = match field {
-            "id" if fields.id_needs_romanising() => {
+        let value = match (field, fields.openalex.as_deref()) {
+            ("id", _) if fields.id_needs_romanising() => {
                 let line = format!("id: {id}");
                 let _ = writeln!(
                     out,
@@ -281,10 +281,10 @@ pub fn stub_fields(fields: &StubFields, template: &str, added: &str) -> Result<S
                 );
                 continue;
             }
-            "id" => id.clone(),
-            "title" => yaml_scalar(&fields.title, false),
-            "authors" => format!("[{}]", authors.join(", ")),
-            "year" => {
+            ("id", _) => id.clone(),
+            ("title", _) => yaml_scalar(&fields.title, false),
+            ("authors", _) => format!("[{}]", authors.join(", ")),
+            ("year", _) => {
                 let line = format!("year: {}", fields.year);
                 match &fields.year_comment {
                     Some(comment) => {
@@ -296,13 +296,13 @@ pub fn stub_fields(fields: &StubFields, template: &str, added: &str) -> Result<S
                 }
                 continue;
             }
-            "venue" => yaml_scalar(&fields.venue, false),
-            "url" => fields.url.clone(),
-            "openalex" if let Some(id) = &fields.openalex => {
+            ("venue", _) => yaml_scalar(&fields.venue, false),
+            ("url", _) => fields.url.clone(),
+            ("openalex", Some(id)) => {
                 has_openalex = true;
-                id.clone()
+                id.to_owned()
             }
-            "added" => added.to_owned(),
+            ("added", _) => added.to_owned(),
             _ => {
                 let placeholder = empty_like(example);
                 let line = format!("{field}: {placeholder}");

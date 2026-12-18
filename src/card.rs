@@ -43,7 +43,7 @@ pub const MIN_WORDS: usize = 8;
 /// The smallest share of items, in percent, a card must keep to be stored.
 pub const MIN_KEPT_PERCENT: usize = 80;
 /// The quote and number checks: claimcheck's text forms, as a library.
-pub const CHECKER: &str = "claimcheck 0.10.0";
+pub const CHECKER: &str = "claimcheck 0.16.3";
 /// Official Antigravity CLI `--settings` JSON denying all file, URL, shell,
 /// and MCP tools so the card call operates only on the supplied text.
 const SETTINGS_JSON: &str = r#"{"toolPermission":"strict","allowNonWorkspaceAccess":false,"permissions":{"deny":["read_file(*)","write_file(*)","read_url(*)","execute_url(*)","download_url(*)","command(*)","mcp(*)"]}}"#;
