@@ -16,7 +16,7 @@ publish = false
 claimcheck = { git = "https://github.com/syz51/claimcheck", rev = "017c493079692d7ba2ffed140502aea8d3526b2d" }
 clap = { version = "4.6.7", features = ["derive"] }
 headless_chrome = "1.0.22"
-jiff = "0.2.39"
+jiff = "1.1.1"
 pdf-extract = "0.12.1"
 regex = "1.13.1"
 roxmltree = "0.21.2"
