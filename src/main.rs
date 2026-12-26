@@ -8349,7 +8349,7 @@ mod tests {
             effective_max_wait(&cli_default),
             Some(http::DEFAULT_SEARCH_MAX_WAIT_S)
         );
-        assert!(http::DEFAULT_SEARCH_MAX_WAIT_S < 120);
+        const { assert!(http::DEFAULT_SEARCH_MAX_WAIT_S < 120) };
         let cli_override =
             Cli::try_parse_from(["papers", "search", "widgets", "--max-wait", "15"]).unwrap();
         assert_eq!(effective_max_wait(&cli_override), Some(15));
