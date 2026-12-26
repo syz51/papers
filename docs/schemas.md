@@ -6,7 +6,7 @@ This page summarises the four JSON / JSONL schemas that `papers` writes. For the
 
 The registry has one JSON object per line, ordered by key. `papers` owns the file; other tools only read it. Unknown values are `null`, never guessed.
 
-The base fields are `schema`, `key`, `type`, `title`, `authors`, `year`, `venue`, `ids{doi, arxiv, dblp, openalex, url}`, `version`, `accessed`, `depth`, `texts[{path, sha256, origin}]`, `duplicate_of`, `source{path, line}` and `verified{at, against, status}`.
+The base fields are `schema`, `key`, `type`, `title`, `authors`, `year`, `venue`, `ids{doi, arxiv, dblp, openalex, url}`, `version`, `accessed`, `depth`, `texts[{path, sha256, origin}]`, `duplicate_of`, `source{path}` (an optional legacy `source.line` is still accepted on read, but `registry build` omits it so edits to one entry do not rewrite later entries) and `verified{at, against, status}`.
 
 Optional fields that `papers` adds to the contract:
 
