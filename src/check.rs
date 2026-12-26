@@ -65,8 +65,9 @@ fn entry_arxiv(r: &Reference) -> Option<String> {
 /// A duplicate rule: its name, what the keys share, and the shared value.
 type DuplicateRule = (&'static str, &'static str, fn(&Reference) -> Option<String>);
 
-/// Runs the record rules.
-pub fn check(records: &[Reference]) -> Vec<Finding> {
+/// Runs the record rules, using `lines` (key → 1-based line in the source
+/// file) when an entry's `source` omits `line`.
+pub fn check_with_lines(records: &[Reference], lines: &BTreeMap<String, usize>) -> Vec<Finding> {
     let mut out = Vec::new();
     let keys: BTreeSet<&str> = records.iter().map(|r| r.key.as_str()).collect();
     let rules: [DuplicateRule; 4] = [
@@ -99,12 +100,12 @@ pub fn check(records: &[Reference]) -> Vec<Finding> {
         let mut found: Vec<Finding> = groups
             .into_iter()
             .filter(|(_, g)| g.len() > 1)
-            .map(|(v, g)| duplicate_finding(rule, what, &v, &g))
+            .map(|(v, g)| duplicate_finding(rule, what, &v, &g, lines))
             .collect();
         found.sort_by(|a, b| key_order(&a.subject, &b.subject));
         out.extend(found);
     }
-    out.extend(duplicate_chains(records));
+    out.extend(duplicate_chains(records, lines));
     for r in records {
         if let Some(target) = &r.duplicate_of
             && !keys.contains(target.as_str())
@@ -117,6 +118,7 @@ pub fn check(records: &[Reference]) -> Vec<Finding> {
                     format!("duplicate_of names key {target}, which the registry does not have"),
                 ),
                 r,
+                lines,
             ));
         }
         if r.ids.doi.is_none() && r.ids.arxiv.is_none() && r.ids.url.is_none() {
@@ -128,6 +130,7 @@ pub fn check(records: &[Reference]) -> Vec<Finding> {
                     "the entry has no DOI, arXiv id, or URL".to_owned(),
                 ),
                 r,
+                lines,
             ));
         }
         if let Some(id) = &r.ids.openalex
@@ -141,6 +144,7 @@ pub fn check(records: &[Reference]) -> Vec<Finding> {
                     format!("ids.openalex {id:?} is not an OpenAlex work id such as W2345273518"),
                 ),
                 r,
+                lines,
             ));
         }
         for (field, value, allowed) in [
@@ -158,6 +162,7 @@ pub fn check(records: &[Reference]) -> Vec<Finding> {
                         format!("{field} {v:?} is not one of {}", allowed.join(", ")),
                     ),
                     r,
+                    lines,
                 ));
             }
         }
@@ -193,7 +198,7 @@ pub fn check(records: &[Reference]) -> Vec<Finding> {
                     format!("verified.at {:?} is not a YYYY-MM-DD calendar date", v.at),
                 ));
             }
-            out.extend(found.into_iter().map(|f| with_source(f, r)));
+            out.extend(found.into_iter().map(|f| with_source(f, r, lines)));
         }
         if let Some(doi) = &r.ids.doi
             && (Doi::parse(doi).is_none()
@@ -207,6 +212,7 @@ pub fn check(records: &[Reference]) -> Vec<Finding> {
                     format!("doi {doi:?} is not a DOI, or ends in a stray character"),
                 ),
                 r,
+                lines,
             ));
         }
         if let Some(date) = &r.checked
@@ -220,6 +226,7 @@ pub fn check(records: &[Reference]) -> Vec<Finding> {
                     format!("checked {date:?} is not a YYYY-MM-DD calendar date"),
                 ),
                 r,
+                lines,
             ));
         }
         if let Some(date) = &r.accessed
@@ -233,6 +240,7 @@ pub fn check(records: &[Reference]) -> Vec<Finding> {
                     format!("accessed {date:?} is not a YYYY-MM-DD calendar date"),
                 ),
                 r,
+                lines,
             ));
         }
     }
@@ -243,7 +251,7 @@ pub fn check(records: &[Reference]) -> Vec<Finding> {
 /// its least key, and a chain at each key whose target is itself a
 /// duplicate, naming the key the chain ends at. Missing targets are left to
 /// `duplicate-target-missing`.
-fn duplicate_chains(records: &[Reference]) -> Vec<Finding> {
+fn duplicate_chains(records: &[Reference], lines: &BTreeMap<String, usize>) -> Vec<Finding> {
     let by_key: BTreeMap<&str, &Reference> = records.iter().map(|r| (r.key.as_str(), r)).collect();
     let next = |k: &str| by_key.get(k).and_then(|r| r.duplicate_of.as_deref());
     let mut out = Vec::new();
@@ -292,6 +300,7 @@ fn duplicate_chains(records: &[Reference]) -> Vec<Finding> {
                         )
                         .data(json!({ "keys": cycle })),
                         by_key[cycle[0]],
+                        lines,
                     ));
                 }
             }
@@ -307,6 +316,7 @@ fn duplicate_chains(records: &[Reference]) -> Vec<Finding> {
                     ),
                 ),
                 r,
+                lines,
             )),
             None => {}
         }
@@ -318,16 +328,32 @@ fn valid_iso_date(s: &str) -> bool {
     s.len() == 10 && s.parse::<jiff::civil::Date>().is_ok()
 }
 
-fn with_source(f: Finding, r: &Reference) -> Finding {
+fn source_line(r: &Reference, lines: &BTreeMap<String, usize>) -> Option<usize> {
+    r.source
+        .as_ref()
+        .and_then(|s| s.line)
+        .or_else(|| lines.get(&r.key).copied())
+}
+
+fn with_source(f: Finding, r: &Reference, lines: &BTreeMap<String, usize>) -> Finding {
     match &r.source {
-        Some(s) => f.evidence(&s.path, format!("line {}", s.line)),
+        Some(s) => match source_line(r, lines) {
+            Some(line) => f.evidence(&s.path, format!("line {line}")),
+            None => f.evidence(&s.path, format!("key {}", r.key)),
+        },
         None => f,
     }
 }
 
 /// One finding per group of keys sharing a value. A group whose members all
 /// point (via `duplicate_of`) at one surviving member is already annotated: info.
-fn duplicate_finding(rule: &'static str, what: &str, value: &str, group: &[&Reference]) -> Finding {
+fn duplicate_finding(
+    rule: &'static str,
+    what: &str,
+    value: &str,
+    group: &[&Reference],
+    lines: &BTreeMap<String, usize>,
+) -> Finding {
     let mut members: Vec<&Reference> = group.to_vec();
     members.sort_by(|a, b| key_order(&a.key, &b.key));
     let keys: Vec<&str> = members.iter().map(|r| r.key.as_str()).collect();
@@ -362,7 +388,11 @@ fn duplicate_finding(rule: &'static str, what: &str, value: &str, group: &[&Refe
     }));
     for r in &members {
         if let Some(s) = &r.source {
-            f = f.evidence(&s.path, format!("line {} (key {})", s.line, r.key));
+            let loc = match source_line(r, lines) {
+                Some(line) => format!("line {line} (key {})", r.key),
+                None => format!("key {}", r.key),
+            };
+            f = f.evidence(&s.path, loc);
         }
     }
     f
@@ -373,11 +403,15 @@ mod tests {
     use super::*;
     use crate::registry::Source;
 
+    fn check(records: &[Reference]) -> Vec<Finding> {
+        check_with_lines(records, &BTreeMap::new())
+    }
+
     fn rec(key: &str) -> Reference {
         let mut r = Reference::new(key.to_owned());
         r.source = Some(Source {
             path: "refs.md".into(),
-            line: key.parse().unwrap_or(1) * 10,
+            line: Some(key.parse().unwrap_or(1) * 10),
         });
         r
     }
@@ -632,5 +666,19 @@ mod tests {
             })
             .collect();
         assert_eq!(got, [("invalid-value", "openalex")]);
+    }
+
+    #[test]
+    fn lineless_source_uses_line_map_or_key_in_evidence() {
+        let mut r = Reference::new("42".into());
+        r.source = Some(Source {
+            path: "refs.md".into(),
+            line: None,
+        });
+        let without_lines = check_with_lines(std::slice::from_ref(&r), &BTreeMap::new());
+        assert_eq!(without_lines[0].evidence[0].locator, "key 42");
+        let lines = BTreeMap::from([("42".to_owned(), 117)]);
+        let with_lines = check_with_lines(&[r], &lines);
+        assert_eq!(with_lines[0].evidence[0].locator, "line 117");
     }
 }

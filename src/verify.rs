@@ -93,10 +93,13 @@ impl Subject {
                 .filter(|_| r.ids.doi.is_none() && r.ids.arxiv.is_none()),
             duplicate_of: r.duplicate_of.clone(),
             invalid: None,
-            evidence: r
-                .source
-                .as_ref()
-                .map(|s| (s.path.clone(), format!("line {}", s.line))),
+            evidence: r.source.as_ref().map(|s| {
+                let loc = match s.line {
+                    Some(line) => format!("line {line}"),
+                    None => format!("key {}", r.key),
+                };
+                (s.path.clone(), loc)
+            }),
             strict_year: false,
         }
     }

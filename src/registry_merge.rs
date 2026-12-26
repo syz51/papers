@@ -381,15 +381,22 @@ fn merge_source(
         if t == b {
             return Ok(o.clone());
         }
-        // When both branches shifted `source.line` in the same catalogue file,
-        // combine the two line offsets rather than raising a spurious conflict.
+        // When both branches share the same catalogue path: if either dropped
+        // `source.line` (the line-less form), keep `line: None`; if both still
+        // carry legacy `source.line` values, combine the two line offsets.
         if let (Some(bs), Some(os), Some(ts)) = (b, o, t)
             && bs.path == os.path
             && bs.path == ts.path
         {
-            let delta_o = os.line as isize - bs.line as isize;
-            let delta_t = ts.line as isize - bs.line as isize;
-            let line = (bs.line as isize + delta_o + delta_t).max(1) as usize;
+            let line = match (bs.line, os.line, ts.line) {
+                (_, None, _) | (_, _, None) => None,
+                (Some(bl), Some(ol), Some(tl)) => {
+                    let delta_o = ol as isize - bl as isize;
+                    let delta_t = tl as isize - bl as isize;
+                    Some((bl as isize + delta_o + delta_t).max(1) as usize)
+                }
+                (None, Some(ol), Some(_)) => Some(ol),
+            };
             return Ok(Some(Source {
                 path: bs.path.clone(),
                 line,
@@ -400,7 +407,10 @@ fn merge_source(
     match (o, t) {
         (Some(_), None) => Ok(o.clone()),
         (None, Some(_)) => Ok(t.clone()),
-        (Some(os), Some(ts)) if os.path == ts.path => Ok(Some(os.clone())),
+        (Some(os), Some(ts)) if os.path == ts.path => Ok(Some(Source {
+            path: os.path.clone(),
+            line: os.line.and(ts.line),
+        })),
         _ => Err(()),
     }
 }
@@ -900,18 +910,40 @@ mod tests {
         let mut b = sample("50", "Paper");
         b.source = Some(Source {
             path: "docs/references.md".to_owned(),
-            line: 100,
+            line: Some(100),
         });
         let mut o = b.clone();
-        o.source.as_mut().unwrap().line = 105; // +5 lines above
+        o.source.as_mut().unwrap().line = Some(105); // +5 lines above
         let mut t = b.clone();
-        t.source.as_mut().unwrap().line = 103; // +3 lines above
+        t.source.as_mut().unwrap().line = Some(103); // +3 lines above
         t.texts.push(text("sources/text/50.txt", "ff"));
 
         let res = merge_three_way(&[b], "base", &[o], "ours", &[t], "theirs").unwrap();
         assert!(res.is_clean());
         let records = registry::parse(&res.render(), "merged").unwrap();
-        assert_eq!(records[0].source.as_ref().unwrap().line, 108);
+        assert_eq!(records[0].source.as_ref().unwrap().line, Some(108));
+        assert_eq!(records[0].texts.len(), 1);
+    }
+
+    #[test]
+    fn merges_lineless_sources_and_drops_legacy_line() {
+        let mut b = sample("50", "Paper");
+        b.source = Some(Source {
+            path: "docs/references.md".to_owned(),
+            line: Some(100),
+        });
+        let mut o = b.clone();
+        o.source.as_mut().unwrap().line = None;
+        let mut t = b.clone();
+        t.source.as_mut().unwrap().line = Some(105);
+        t.texts.push(text("sources/text/50.txt", "ff"));
+
+        let res = merge_three_way(&[b], "base", &[o], "ours", &[t], "theirs").unwrap();
+        assert!(res.is_clean());
+        let rendered = res.render();
+        assert!(!rendered.contains("\"line\""), "{rendered}");
+        let records = registry::parse(&rendered, "merged").unwrap();
+        assert_eq!(records[0].source.as_ref().unwrap().line, None);
         assert_eq!(records[0].texts.len(), 1);
     }
 
