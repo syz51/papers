@@ -1,4 +1,4 @@
-//! `papers registry build` and `papers registry check`.
+//! `papers registry build`, `papers registry check`, and `papers registry remove`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -427,7 +427,7 @@ pub fn build(config: &Config, from: From, dry_run: bool) -> Result<bool, String>
     };
     for key in &vanished {
         eprintln!(
-            "papers: warning: key {key} is in {} but no longer in {}; kept (keys are never deleted)",
+            "papers: warning: key {key} is in {} but no longer in {}; kept (keys are never deleted; run papers registry remove {key} to remove it)",
             config.display(&config.registry),
             parsed.source
         );
@@ -464,7 +464,10 @@ pub fn check(config: &Config, from: Option<From>, format: Format) -> Result<bool
                     "key-missing-from-source",
                     Severity::Warn,
                     key.clone(),
-                    format!("key {key} is in {registry_name} but not in {}", parsed.source),
+                    format!(
+                        "key {key} is in {registry_name} but not in {}; run papers registry remove {key} to remove it",
+                        parsed.source
+                    ),
                 ));
             }
             if let Some(existing) = &existing
@@ -514,4 +517,63 @@ pub fn check(config: &Config, from: Option<From>, format: Format) -> Result<bool
         }
     );
     Ok(ok)
+}
+
+/// Deletes entries from the registry whose keys are no longer present in the
+/// source (notes or catalogue). Refuses with exit 1 (`Ok(false)`) and leaves
+/// the registry untouched if any requested key is still given by the source.
+pub fn remove(config: &Config, from: From, keys: &[String], dry_run: bool) -> Result<bool, String> {
+    let registry_name = config.display(&config.registry);
+    if !config.registry.is_file() {
+        return Err(format!("no registry at {registry_name}"));
+    }
+    let parsed = parse_source(config, from)?;
+    let source_keys: BTreeSet<&str> = parsed.records.iter().map(|r| r.key.as_str()).collect();
+    let mut seen = BTreeSet::new();
+    let unique_keys: Vec<&str> = keys
+        .iter()
+        .map(String::as_str)
+        .filter(|k| seen.insert(*k))
+        .collect();
+    let still_present: Vec<&str> = unique_keys
+        .iter()
+        .copied()
+        .filter(|k| source_keys.contains(*k))
+        .collect();
+    if !still_present.is_empty() {
+        for key in still_present {
+            eprintln!(
+                "papers: refusing to remove key {key}: still in {} (delete it from the source first)",
+                parsed.source
+            );
+        }
+        return Ok(false);
+    }
+    if dry_run {
+        let records = registry::load(&config.registry)?
+            .ok_or_else(|| format!("no registry at {registry_name}"))?;
+        for &key in &unique_keys {
+            if !records.iter().any(|r| r.key == key) {
+                return Err(format!("{registry_name}: no entry with key {key}"));
+            }
+        }
+        for key in &unique_keys {
+            println!("would remove key {key} from {registry_name}");
+        }
+        return Ok(true);
+    }
+    let remove_set: BTreeSet<&str> = unique_keys.iter().copied().collect();
+    registry::update(&config.registry, |records| {
+        for &key in &unique_keys {
+            if !records.iter().any(|r| r.key == key) {
+                return Err(format!("{registry_name}: no entry with key {key}"));
+            }
+        }
+        records.retain(|r| !remove_set.contains(r.key.as_str()));
+        Ok(())
+    })?;
+    for key in &unique_keys {
+        println!("removed key {key} from {registry_name}");
+    }
+    Ok(true)
 }
