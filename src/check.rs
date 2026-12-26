@@ -12,6 +12,8 @@
 //! | `malformed-date` | error (warn for reported dates) | an access, reported, `checked` or `verified.at` date that is not a calendar date |
 //! | `invalid-value` | error | `type`, `depth` or `verified.status` outside the `rf.reference/1` vocabulary, or `ids.openalex` that is no work id |
 //! | `key-mismatch` | error | the heading number and the `[N]` entry number differ |
+//! | `worktree-duplicate-doi`, `worktree-duplicate-arxiv` | warn | another git worktree already registered the same DOI or arXiv id under a different key |
+//! | `worktree-key-conflict` | warn | another git worktree uses the same key for a different title |
 //! | plus the parser's `entry-unnumbered`, `entry-missing`, `duplicate-key`, `duplicate-annotation-conflict`, `ambiguous-id`, `authors-unparsed`, `frontmatter-invalid`, `depth-invalid`, `depth-unparsed`, `depth-missing` |
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,7 +25,8 @@ use crate::finding::{Finding, Severity};
 use crate::id::ArxivId;
 use crate::refs::{Doi, Ref};
 use crate::registry::{DEPTHS, Reference, TYPES, VERIFIED_STATUSES, key_order};
-use crate::text::{normalize_url, title_author_key};
+use crate::text::{self, normalize_url, title_author_key};
+use crate::worktree::OtherRegistry;
 
 /// Turns parse issues into findings located in their files.
 pub fn issue_findings(issues: &[Issue]) -> Vec<Finding> {
@@ -398,6 +401,160 @@ fn duplicate_finding(
     f
 }
 
+/// Checks `records` against registries from other git worktrees, reporting:
+/// - `worktree-duplicate-doi`: a DOI already registered under another key in another worktree;
+/// - `worktree-duplicate-arxiv`: an arXiv id already registered under another key in another worktree;
+/// - `worktree-key-conflict`: a key that another worktree uses for a different normalized title.
+pub fn check_other_worktrees(
+    records: &[Reference],
+    lines: &BTreeMap<String, usize>,
+    others: &[OtherRegistry],
+) -> Vec<Finding> {
+    if others.is_empty() || records.is_empty() {
+        return Vec::new();
+    }
+    let mut local_doi_keys: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+    let mut local_arxiv_keys: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+    for r in records {
+        if let Some(doi) = entry_doi(r) {
+            local_doi_keys.entry(doi).or_default().insert(&r.key);
+        }
+        if let Some(arxiv) = entry_arxiv(r) {
+            local_arxiv_keys.entry(arxiv).or_default().insert(&r.key);
+        }
+    }
+
+    let mut out = Vec::new();
+    for other in others {
+        let other_path = other.path.display().to_string();
+        let other_by_key: BTreeMap<&str, &Reference> =
+            other.records.iter().map(|o| (o.key.as_str(), o)).collect();
+        let mut other_by_doi: BTreeMap<String, Vec<&Reference>> = BTreeMap::new();
+        let mut other_by_arxiv: BTreeMap<String, Vec<&Reference>> = BTreeMap::new();
+        for o in &other.records {
+            if let Some(doi) = entry_doi(o) {
+                other_by_doi.entry(doi).or_default().push(o);
+            }
+            if let Some(arxiv) = entry_arxiv(o) {
+                other_by_arxiv.entry(arxiv).or_default().push(o);
+            }
+        }
+
+        for r in records {
+            // 1. Key used for a different title in the other worktree.
+            if let Some(o) = other_by_key.get(r.key.as_str())
+                && let (Some(lt), Some(ot)) = (r.title.as_deref(), o.title.as_deref())
+            {
+                let lk = text::key(lt);
+                let ok = text::key(ot);
+                if !lk.is_empty() && !ok.is_empty() && lk != ok {
+                    let f = Finding::new(
+                        "worktree-key-conflict",
+                        Severity::Warn,
+                        r.key.clone(),
+                        format!(
+                            "key {} has title {lt:?} here, but worktree {} uses it for {ot:?}",
+                            r.key, other.branch
+                        ),
+                    )
+                    .data(json!({
+                        "key": r.key,
+                        "branch": other.branch,
+                        "title": lt,
+                        "other_title": ot,
+                    }))
+                    .evidence(
+                        &other_path,
+                        format!("worktree {} (key {})", other.branch, o.key),
+                    );
+                    out.push(with_source(f, r, lines));
+                }
+            }
+
+            // 2. DOI registered under a different key in the other worktree.
+            if let Some(doi) = entry_doi(r)
+                && let Some(matches) = other_by_doi.get(&doi)
+            {
+                for o in matches {
+                    if o.key == r.key
+                        || r.duplicate_of.as_deref() == Some(o.key.as_str())
+                        || o.duplicate_of.as_deref() == Some(r.key.as_str())
+                        || local_doi_keys
+                            .get(&doi)
+                            .is_some_and(|ks| ks.contains(o.key.as_str()))
+                    {
+                        continue;
+                    }
+                    let f = Finding::new(
+                        "worktree-duplicate-doi",
+                        Severity::Warn,
+                        r.key.clone(),
+                        format!(
+                            "DOI {doi} is also registered as key {} in worktree {}",
+                            o.key, other.branch
+                        ),
+                    )
+                    .data(json!({
+                        "key": r.key,
+                        "other_key": o.key,
+                        "branch": other.branch,
+                        "value": doi,
+                    }))
+                    .evidence(
+                        &other_path,
+                        format!("worktree {} (key {})", other.branch, o.key),
+                    );
+                    out.push(with_source(f, r, lines));
+                }
+            }
+
+            // 3. arXiv id registered under a different key in the other worktree.
+            if let Some(arxiv) = entry_arxiv(r)
+                && let Some(matches) = other_by_arxiv.get(&arxiv)
+            {
+                for o in matches {
+                    if o.key == r.key
+                        || r.duplicate_of.as_deref() == Some(o.key.as_str())
+                        || o.duplicate_of.as_deref() == Some(r.key.as_str())
+                        || local_arxiv_keys
+                            .get(&arxiv)
+                            .is_some_and(|ks| ks.contains(o.key.as_str()))
+                    {
+                        continue;
+                    }
+                    let f = Finding::new(
+                        "worktree-duplicate-arxiv",
+                        Severity::Warn,
+                        r.key.clone(),
+                        format!(
+                            "arXiv id {arxiv} is also registered as key {} in worktree {}",
+                            o.key, other.branch
+                        ),
+                    )
+                    .data(json!({
+                        "key": r.key,
+                        "other_key": o.key,
+                        "branch": other.branch,
+                        "value": arxiv,
+                    }))
+                    .evidence(
+                        &other_path,
+                        format!("worktree {} (key {})", other.branch, o.key),
+                    );
+                    out.push(with_source(f, r, lines));
+                }
+            }
+        }
+    }
+
+    out.sort_by(|a, b| {
+        key_order(&a.subject, &b.subject)
+            .then_with(|| a.rule.cmp(b.rule))
+            .then_with(|| a.message.cmp(&b.message))
+    });
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -680,5 +837,75 @@ mod tests {
         let lines = BTreeMap::from([("42".to_owned(), 117)]);
         let with_lines = check_with_lines(&[r], &lines);
         assert_eq!(with_lines[0].evidence[0].locator, "line 117");
+    }
+
+    #[test]
+    fn check_other_worktrees_flags_conflicts_and_ignores_shared_entries() {
+        let mut shared_local = rec("1");
+        shared_local.title = Some("Shared: A Study".into());
+        shared_local.ids.doi = Some("10.1234/shared.1".into());
+
+        // Punctuation-only title difference on same key is not a conflict.
+        let mut shared_other = rec("1");
+        shared_other.title = Some("shared — a study".into());
+        shared_other.ids.doi = Some("10.1234/shared.1".into());
+
+        // Same key, different title -> worktree-key-conflict.
+        let mut clash_local = rec("11");
+        clash_local.title = Some("HoH: Hierarchical History".into());
+        clash_local.ids.arxiv = Some("2503.04800".into());
+
+        let mut clash_other = rec("11");
+        clash_other.title = Some("FRESCO: Fast Retrieval".into());
+        clash_other.ids.arxiv = Some("2604.14227".into());
+
+        // Duplicate arXiv id under a different key -> worktree-duplicate-arxiv.
+        let mut dup_arxiv_local = rec("12");
+        dup_arxiv_local.title = Some("FRESCO: Fast Retrieval".into());
+        dup_arxiv_local.ids.url = Some("https://arxiv.org/abs/2604.14227v2".into());
+
+        // Duplicate DOI under a different key -> worktree-duplicate-doi.
+        let mut dup_doi_other = rec("13");
+        dup_doi_other.title = Some("Alpha Study".into());
+        dup_doi_other.ids.doi = Some("10.5555/alpha.1".into());
+
+        let mut dup_doi_local = rec("14");
+        dup_doi_local.title = Some("Alpha Study".into());
+        dup_doi_local.ids.url = Some("https://doi.org/10.5555/ALPHA.1".into());
+
+        // Annotated duplicate pointing to other key is skipped.
+        let mut annotated_local = rec("15");
+        annotated_local.ids.doi = Some("10.5555/alpha.1".into());
+        annotated_local.duplicate_of = Some("13".into());
+
+        let others = [OtherRegistry {
+            branch: "task/peer".into(),
+            path: std::path::PathBuf::from("/wt/docs/references.jsonl"),
+            records: vec![shared_other, clash_other, dup_doi_other],
+        }];
+        let found = check_other_worktrees(
+            &[
+                shared_local,
+                clash_local,
+                dup_arxiv_local,
+                dup_doi_local,
+                annotated_local,
+            ],
+            &BTreeMap::new(),
+            &others,
+        );
+        let got = rules(&found);
+        assert_eq!(
+            got,
+            [
+                ("worktree-key-conflict", Severity::Warn, "11"),
+                ("worktree-duplicate-arxiv", Severity::Warn, "12"),
+                ("worktree-duplicate-doi", Severity::Warn, "14"),
+            ],
+            "{found:#?}"
+        );
+        for f in &found {
+            assert_eq!(f.data.as_ref().unwrap()["branch"], "task/peer");
+        }
     }
 }

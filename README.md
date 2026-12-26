@@ -70,10 +70,11 @@ Run `papers <command> --help` for all flags. Global options: `--config <PATH>`, 
 | --- | --- | --- |
 | `fetch` | Look up metadata by arXiv id, DOI, SSRN/NBER URL, OpenAlex id (`openalex:W…`), or `--title` | `papers fetch 2601.00001 10.1234/abc` |
 | `search` | Search arXiv (default), OpenAlex, DBLP, Semantic Scholar, or CiNii Research | `papers search --source openalex "retrieval evaluation" --since 2024-01-01` |
-| `seen` | Check whether a work is already in the registry or notes | `papers seen 10.1234/abc` |
+| `seen` | Check whether a work is already in the registry, notes, or another git worktree's registry | `papers seen 10.1234/abc` |
+| `next` | Print and reserve the next free numeric catalogue number across the default branch and all worktrees | `papers next --count 2` |
 | `stub` | Print or `--write` a paper note from the project template | `papers stub 2601.00001 --write` |
 | `registry build` | Parse a Markdown catalogue or paper notes into `references.jsonl`, preserving tool state | `papers registry build` |
-| `registry check` | Check duplicates, ids, dates, parse issues, and stale derivatives (`rf.finding/1`) | `papers registry check --format jsonl` |
+| `registry check` | Check duplicates, ids, dates, parse issues, cross-worktree clashes, and stale derivatives (`rf.finding/1`) | `papers registry check --format jsonl` |
 | `registry remove` | Delete registry entries whose key is no longer in the source (refuses keys still in the source) | `papers registry remove <key>` |
 | `registry merge` | Three-way by-key merge of `rf.reference/1` registries for Git (`%O %A %B`) | `papers registry merge %O %A %B` |
 | `registry attach` | Record a local text file in an entry's `texts` with its SHA-256 and manifest | `papers registry attach --key 12 --text sources/text/12.txt` |
@@ -91,7 +92,7 @@ Run `papers <command> --help` for all flags. Global options: `--config <PATH>`, 
 
 ## Merging across branches
 
-Parallel branches or worktrees that add paper notes, attach texts, or log searches otherwise conflict on `references.jsonl` and `.research/papers/search.jsonl` (and resolving a registry conflict by taking one side and rerunning `papers registry build` loses the other branch's `texts[]`). `papers` provides two Git merge rules:
+Parallel branches or worktrees that add paper notes, attach texts, or log searches otherwise conflict on `references.jsonl` and `.research/papers/search.jsonl` (and resolving a registry conflict by taking one side and rerunning `papers registry build` loses the other branch's `texts[]`). Before appending new numbered catalogue entries in a worktree, check `papers seen <doi|arxiv>` (which scans other worktrees' registries too) and reserve numbers with `papers next` (which skips keys on the default branch, in every `git worktree list` checkout, and in `.research/papers/reserved-keys.json`). `papers registry check` also flags DOIs, arXiv ids, and key-title clashes against other worktrees. `papers` also provides two Git merge rules:
 
 - **Reference registry (`[papers] registry`):** custom merge driver `merge=papers-registry` (`papers registry merge %O %A %B`), which merges entries three-way by key, keeps the union of `texts[]` by path, combines field edits on the same key, and emits conflict markers only on irreconcilable scalar conflicts.
 - **Search log (`[papers] search_log`):** Git's built-in `merge=union`, which keeps every line from both branches of the append-only log.
