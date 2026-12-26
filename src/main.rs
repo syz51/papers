@@ -3974,6 +3974,13 @@ fn keeps_mode(asked: Option<registry::Extraction>, text: &registry::Text) -> boo
     }
 }
 
+/// Printed when `papers read` finds no PDF across all candidates, pointing to
+/// the local-text and local-PDF alternatives.
+const NO_CANDIDATE_PDF_MSG: &str = "\
+no candidate yielded a PDF; open the landing page in a browser\n\
+a text you already hold: `papers registry attach --key <KEY> --text <PATH> --origin <URL>` \
+(a local PDF: `papers read --file <PATH> --key <KEY> --origin <URL> --record`)";
+
 /// `read` after the registered report: finds a recorded copy named for this
 /// run, else downloads.
 fn read_from(
@@ -4159,7 +4166,7 @@ fn read_from(
         }
         Some(Saved::PdfOnly) => Ok(false),
         None => {
-            println!("no candidate yielded a PDF; open the landing page in a browser");
+            println!("{NO_CANDIDATE_PDF_MSG}");
             Ok(false)
         }
     }
@@ -4344,7 +4351,7 @@ fn read_docling(
         }
         Some(Saved::PdfOnly) => Ok(false),
         None => {
-            println!("no candidate yielded a PDF; open the landing page in a browser");
+            println!("{NO_CANDIDATE_PDF_MSG}");
             Ok(false)
         }
     }
@@ -4618,7 +4625,9 @@ fn download(
         return Err(format!(
             "no PDF of {input} found: the landing page links to {}, whose first page lacks \
              the title {:?}, so not registered. Given the URL of a PDF you have checked, \
-             `papers read <URL> --key <KEY> --record` registers it",
+             `papers read <URL> --key <KEY> --record` registers it; for a text you already \
+             hold, `papers registry attach --key <KEY> --text <PATH> --origin <URL>` \
+             (for a local PDF, `papers read --file <PATH> --key <KEY> --origin <URL> --record`)",
             rejected.join(", "),
             target.title
         ));
@@ -7107,8 +7116,17 @@ mod tests {
         );
         let err = record_key(&root, None, false).unwrap_err();
         server.join().unwrap();
+        assert!(err.contains("no PDF of"), "{err}");
         assert!(err.contains(&format!("{base}/resources/help.pdf")), "{err}");
         assert!(err.contains("lacks the title"), "{err}");
+        assert!(
+            err.contains("papers registry attach --key <KEY> --text <PATH> --origin <URL>"),
+            "{err}"
+        );
+        assert!(
+            err.contains("papers read --file <PATH> --key <KEY> --origin <URL> --record"),
+            "{err}"
+        );
         assert!(texts_of_k(&root).is_empty());
         let left: Vec<_> = std::fs::read_dir(root.join("sources/text"))
             .unwrap()
