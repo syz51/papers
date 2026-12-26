@@ -462,3 +462,65 @@ Inspection depth: full.
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn build_keeps_vanished_keys_and_names_registry_remove() {
+    let dir = project("vanished-hint", "notes = \"notes\"\n");
+    std::fs::write(
+        dir.join("notes/keep.md"),
+        "---\nid: keep\ntitle: Kept Paper\nurl: https://example.org/keep\n---\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("notes/gone.md"),
+        "---\nid: gone\ntitle: Gone Paper\nurl: https://example.org/gone\n---\n",
+    )
+    .unwrap();
+    let first = papers(&dir, &["registry", "build"]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    // Delete gone.md and rebuild: build must still keep `gone` and tell the user
+    // about `papers registry remove`.
+    std::fs::remove_file(dir.join("notes/gone.md")).unwrap();
+    let second = papers(&dir, &["registry", "build"]);
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(second.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("papers: warning: key gone is in refs.jsonl but no longer in notes")
+            && stderr.contains("keys are never deleted")
+            && stderr.contains("papers registry remove gone"),
+        "{stderr}"
+    );
+    assert_eq!(
+        titles(&dir),
+        [
+            ("gone".to_owned(), Some("Gone Paper".to_owned())),
+            ("keep".to_owned(), Some("Kept Paper".to_owned())),
+        ]
+    );
+
+    // `registry check` reports `key-missing-from-source` and also names `papers registry remove`.
+    let check = papers(&dir, &["registry", "check", "--format", "jsonl"]);
+    assert!(check.status.success());
+    let findings: Vec<serde_json::Value> = String::from_utf8_lossy(&check.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let missing = findings
+        .iter()
+        .find(|f| f["rule"] == "key-missing-from-source")
+        .expect("expected key-missing-from-source finding");
+    assert_eq!(missing["subject"], "gone");
+    assert!(
+        missing["message"]
+            .as_str()
+            .unwrap()
+            .contains("papers registry remove gone"),
+        "{missing}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -338,8 +338,9 @@ enum Command {
         #[arg(long, conflicts_with = "key")]
         cap: Option<u32>,
     },
-    /// Build, check, or merge the reference registry (rf.reference/1 JSONL),
-    /// attach a text to an entry, or fill abstracts.
+    /// Build, check, remove vanished entries from, or merge the reference
+    /// registry (rf.reference/1 JSONL), attach a text to an entry, or fill
+    /// abstracts.
     Registry {
         #[command(subcommand)]
         action: RegistryAction,
@@ -466,6 +467,19 @@ enum RegistryAction {
         source: RegistrySource,
         #[arg(long, value_enum, default_value_t = finding::Format::Text)]
         format: finding::Format,
+    },
+    /// Remove entries whose key is no longer given by the source (notes or
+    /// catalogue), leaving every other entry and its texts unchanged. Refuses
+    /// with exit 1 if any named key is still in the source.
+    Remove {
+        /// Registry key(s) to remove.
+        #[arg(value_name = "KEY", required = true)]
+        keys: Vec<String>,
+        #[command(flatten)]
+        source: RegistrySource,
+        /// Print what would be removed; write nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Record a text file already in the project (fetched by hand, or by another
     /// tool) in an entry's `texts`, with its sha256. Replaces a text at the same path,
@@ -1748,6 +1762,15 @@ fn registry(
         RegistryAction::Check { source, format } => {
             let from = apply(&mut config, source);
             registry_cmd::check(&config, from, format)
+        }
+        RegistryAction::Remove {
+            keys,
+            source,
+            dry_run,
+        } => {
+            let from = apply(&mut config, source);
+            let from = from.unwrap_or_else(|| registry_cmd::default_from(&config));
+            registry_cmd::remove(&config, from, &keys, dry_run)
         }
         RegistryAction::Attach {
             key,
