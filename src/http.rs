@@ -654,7 +654,7 @@ impl Cooldown {
             .ok()
             .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
             .map(|t| {
-                t.to_zoned(jiff::tz::TimeZone::system())
+                t.to_zoned_datetime(jiff::tz::TimeZone::system())
                     .strftime("%H:%M:%S %Z")
                     .to_string()
             })
