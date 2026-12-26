@@ -27,8 +27,10 @@ mod refs;
 mod registered;
 mod registry;
 mod registry_cmd;
+mod registry_merge;
 mod searchlog;
 mod seen;
+mod setup;
 mod sources;
 mod structure;
 mod text;
@@ -323,11 +325,23 @@ enum Command {
         #[arg(long, conflicts_with = "key")]
         cap: Option<u32>,
     },
-    /// Build or check the reference registry (rf.reference/1 JSONL), attach a
-    /// text to an entry, or fill abstracts.
+    /// Build, check, or merge the reference registry (rf.reference/1 JSONL),
+    /// attach a text to an entry, or fill abstracts.
     Registry {
         #[command(subcommand)]
         action: RegistryAction,
+    },
+    /// Configure Git merge rules for the reference registry and search log
+    /// (.gitattributes and the `papers-registry` merge driver).
+    Setup {
+        /// Register the `papers-registry` merge driver in your global Git
+        /// config (~/.gitconfig) instead of updating a repository's
+        /// .gitattributes and local config.
+        #[arg(long)]
+        global: bool,
+        /// Print what would be written; change nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Print the resolved configuration: config file, project root, and paths.
     Config {
@@ -469,6 +483,21 @@ enum RegistryAction {
         /// Registry file (overrides [papers] registry).
         #[arg(long, value_name = "PATH")]
         registry: Option<PathBuf>,
+    },
+    /// Three-way by-key merge of rf.reference/1 registries, for use as a Git
+    /// custom merge driver (`papers registry merge %O %A %B`). Merges entries
+    /// by key and field-by-field (keeping the union of `texts[]` by path),
+    /// overwrites <OURS>, and exits 0 when clean or 1 on a conflict.
+    Merge {
+        /// Ancestor (base) registry file (%O).
+        #[arg(value_name = "BASE")]
+        base: PathBuf,
+        /// Current (ours) registry file (%A); overwritten with the merged result.
+        #[arg(value_name = "OURS")]
+        ours: PathBuf,
+        /// Other (theirs) registry file (%B).
+        #[arg(value_name = "THEIRS")]
+        theirs: PathBuf,
     },
 }
 
@@ -1031,8 +1060,31 @@ fn parse_date(s: &str) -> Result<Date, String> {
         .ok_or_else(|| format!("expected a date as YYYY-MM-DD, got {s:?}"))
 }
 
+fn exit_code(result: Result<bool, String>) -> ExitCode {
+    match result {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(message) => {
+            eprintln!("papers: error: {message}");
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // Commands that do not need `research.toml` run before config loading, so
+    // a mid-merge or broken config file never blocks the Git merge driver.
+    match &cli.command {
+        Command::Registry {
+            action: RegistryAction::Merge { base, ours, theirs },
+        } => return exit_code(registry_merge::merge_files(base, ours, theirs)),
+        Command::Setup {
+            global: true,
+            dry_run,
+        } => return exit_code(setup::run_global(*dry_run)),
+        _ => {}
+    }
     let config = match load_config(&cli) {
         Ok(config) => config,
         Err(message) => {
@@ -1227,19 +1279,13 @@ fn main() -> ExitCode {
             reply.as_deref(),
         ),
         Command::Registry { action } => registry(config, action, &http),
+        Command::Setup { dry_run, .. } => setup::run_repo(&config, dry_run),
         Command::Config { json } => {
             show_config(&config, json);
             Ok(true)
         }
     };
-    match result {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::FAILURE,
-        Err(message) => {
-            eprintln!("papers: error: {message}");
-            ExitCode::from(2)
-        }
-    }
+    exit_code(result)
 }
 
 fn export_bib(
@@ -1738,6 +1784,9 @@ fn registry(
                 println!("not reproduced: {}", found.not_reproduced.join(" "));
             }
             Ok(true)
+        }
+        RegistryAction::Merge { base, ours, theirs } => {
+            registry_merge::merge_files(&base, &ours, &theirs)
         }
     }
 }

@@ -17,9 +17,11 @@ Paths that `papers` prints (a result's `note`, a written stub, and registry `tex
 | `seen` | Is a work already in the registry or notes? Prints matching keys | `papers seen 10.1234/abc` |
 | `registry build` | Parse the catalogue or notes into the registry, keeping tool-added state | `papers registry build` |
 | `registry check` | Duplicates, missing ids, bad dates, parse problems, as `rf.finding/1` | `papers registry check --format jsonl` |
+| `registry merge` | Three-way by-key merge of `rf.reference/1` registries (`%O %A %B`) for Git | `papers registry merge %O %A %B` |
 | `registry attach` | Record a text file already in the project in an entry's `texts`, with its sha256, and update its manifest | `papers registry attach --key 12 --text sources/text/12.txt --origin <url> --extraction layout` |
 | `registry record-pdfs` | Record `pdf_sha256` for texts saved before `read` recorded it, when the saved PDF reproduces the text; no network request | `papers registry record-pdfs --dry-run` |
 | `registry abstracts` | Fill the `abstract` field of entries that have none, from arXiv and OpenAlex by id; no PDF download | `papers registry abstracts --dry-run` |
+| `setup` | Write `.gitattributes` merge rules and register the `papers-registry` Git merge driver | `papers setup` |
 | `card` | Make a paper card (`rf.paper-card/1`) from an entry's local text with one headless model call (default: Gemini 4 Neon via official Antigravity CLI `agy`); keep only items whose quotes check. Off unless `[papers] cards = true` | `papers card --key 12` |
 | `structure` | Write the `rf.paper-structure/1` sidecar of texts: pages, section spans, the reference list, the registry entries it cites and Markdown tables | `papers structure --all` |
 | `verify` | Compare registry entries (or notes) with arXiv, Crossref, OpenAlex | `papers verify --keys 12,40 --format jsonl` |
@@ -218,6 +220,30 @@ A text is named by the keys of the registry entries that list its path, else by 
 - The last lines give the counts and the keys whose source has no abstract. `--dry-run` prints the same and writes nothing. The exit code is 1 when a lookup failed, else 0.
 
 [interfaces.md](interfaces.md#the-abstract-field-of-rfreference1) defines the two fields.
+
+## `registry merge`
+
+`papers registry merge <BASE> <OURS> <THEIRS>` is a Git custom merge driver (`papers registry merge %O %A %B`) for `rf.reference/1` registries. It does not read `research.toml`, so a mid-merge config conflict never stops it.
+
+- Entries are matched by `key` across base (`%O`), ours (`%A`), and theirs (`%B`) and written back to `<OURS>` sorted by registry key order. An empty base file (such as an add/add merge when two branches create the registry independently) is handled cleanly.
+- Keys added on either branch are kept with all their fields and `texts[]`.
+- When both branches modify the same key, fields merge three-way:
+  - `texts[]` merges by `path`, keeping the union of texts added on either side. When both sides modify metadata on the same text `path` with the same `sha256` (for example `pdf_sha256` on one branch and `extraction` on the other), those fields merge too.
+  - `ids` fields, `extra` fields (such as `abstract` and `abstract_source`), and `author_variants` merge per field/item.
+  - When both branches shift `source.line` in the same catalogue file by different amounts, the two line deltas combine (`base + (ours - base) + (theirs - base)`).
+  - `verified` is cleared if the other branch changed bibliographic metadata (`title`, `authors`, `year`, `venue`, `ids.doi`, `ids.arxiv`, or `checked` for `manual`), matching `registry build`.
+- Exit codes: `0` when every key merged cleanly; `1` when one or more keys have irreconcilable conflicts (clean keys are still written in key order, conflicted keys are wrapped in `<<<<<<< ours` / `=======` / `>>>>>>> theirs` markers, and each conflicted key and field is printed to stderr); `2` on I/O, JSON parse, or duplicate-key errors (leaving `<OURS>` unchanged).
+
+## `setup`
+
+`papers setup [--dry-run]` configures a Git repository so parallel branches merge the registry and search log without spurious conflicts:
+
+1. Resolves `[papers] registry` and `[papers] search_log` relative to the Git repository root and idempotently adds or updates their rules in `.gitattributes`:
+   - `<registry> merge=papers-registry` (root-level single-segment paths are anchored with a leading `/`, such as `/references.jsonl`)
+   - `<search_log> merge=union`
+2. Registers the `papers-registry` merge driver in the repository's local Git config (`merge.papers-registry.name` and `merge.papers-registry.driver = papers registry merge %O %A %B`), which all worktrees of the repository share.
+
+`papers setup --global [--dry-run]` registers the `papers-registry` merge driver in `~/.gitconfig` without touching `.gitattributes`, so any fresh clone that already commits `.gitattributes` uses the driver automatically. `--dry-run` prints what would change without writing.
 
 ## Paper cards (`card`)
 

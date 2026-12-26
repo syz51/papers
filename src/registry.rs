@@ -220,7 +220,7 @@ impl Reference {
     }
 
     /// True when the bibliographic fields (what `verify` checks) are equal.
-    fn same_metadata(&self, other: &Reference) -> bool {
+    pub(crate) fn same_metadata(&self, other: &Reference) -> bool {
         self.title == other.title
             && self.authors == other.authors
             && self.year == other.year
@@ -231,7 +231,7 @@ impl Reference {
 
     /// True when `self.verified` records the hand check of another `checked`
     /// date than `fresh` has. An index result does not depend on the date.
-    fn hand_check_changed(&self, fresh: &Reference) -> bool {
+    pub(crate) fn hand_check_changed(&self, fresh: &Reference) -> bool {
         self.checked != fresh.checked
             && self.verified.as_ref().is_some_and(|v| v.status == "manual")
     }
