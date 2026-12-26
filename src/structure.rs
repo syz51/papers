@@ -11,8 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
+use crate::id::ArxivId;
+use crate::refs::{Doi, Ref};
 use crate::registry::Reference;
 use crate::text;
 
@@ -155,6 +157,25 @@ impl Structure {
         self.words < SHORT_WORDS
     }
 
+    /// The reference list in owned form, matching [`read_sidecar`].
+    pub fn loaded_refs(&self) -> Option<LoadedRefList> {
+        self.references.known().map(|r| LoadedRefList {
+            first_line: r.first_line,
+            last_line: r.last_line,
+            split: r.split.to_owned(),
+            entries: r
+                .entries
+                .iter()
+                .map(|e| LoadedEntry {
+                    first_line: e.first_line,
+                    last_line: e.last_line,
+                    key: e.key.clone(),
+                    by: e.by.map(str::to_owned),
+                })
+                .collect(),
+        })
+    }
+
     /// One line for the user.
     pub fn summary(&self) -> String {
         let count = |kind| self.sections.iter().filter(|s| s.kind == kind).count();
@@ -289,6 +310,16 @@ impl Targets {
             .sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
         out.titles.dedup_by(|later, first| later.0 == first.0);
         out
+    }
+
+    /// Longest registered title (at least `MIN_TITLE` normalized characters)
+    /// contained in `ref_text`, returning its canonical registry key.
+    pub fn match_title(&self, ref_text: &str) -> Option<&str> {
+        let normal = text::key(ref_text);
+        self.titles
+            .iter()
+            .find(|(title, _)| normal.contains(title.as_str()))
+            .map(|(_, key)| key.as_str())
     }
 }
 
@@ -1619,6 +1650,201 @@ fn matches(lines: &[&str], first: usize, last: usize, targets: &Targets) -> Vec<
     out
 }
 
+/// One reference entry loaded from a sidecar or freshly built structure.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct LoadedEntry {
+    pub first_line: usize,
+    pub last_line: usize,
+    pub key: Option<String>,
+    pub by: Option<String>,
+}
+
+/// Reference list loaded from a sidecar or freshly built structure.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct LoadedRefList {
+    pub first_line: usize,
+    pub last_line: usize,
+    pub split: String,
+    pub entries: Vec<LoadedEntry>,
+}
+
+/// Reference-list portion of a `rf.paper-structure/1` sidecar on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedSidecar {
+    pub sha256: String,
+    pub references: Option<LoadedRefList>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RawSidecar {
+    schema: String,
+    text: RawTextInfo,
+    references: serde_json::Value,
+    #[serde(default)]
+    warnings: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RawTextInfo {
+    sha256: String,
+}
+
+/// Reads an existing `rf.paper-structure/1` sidecar's sha256, warnings, and
+/// reference list. Returns `None` when the file is missing, unreadable,
+/// malformed, or has another schema.
+pub fn read_sidecar(path: &Path) -> Option<LoadedSidecar> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let parsed: RawSidecar = serde_json::from_str(&raw).ok()?;
+    if parsed.schema != SCHEMA {
+        return None;
+    }
+    let references = if parsed.references.is_object() {
+        serde_json::from_value::<LoadedRefList>(parsed.references).ok()
+    } else {
+        None
+    };
+    Some(LoadedSidecar {
+        sha256: parsed.text.sha256,
+        references,
+        warnings: parsed.warnings,
+    })
+}
+
+/// Cleaned text and identifiers extracted from one entry of a local reference
+/// list (`first_line..=last_line`, 1-based inclusive).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalRef {
+    pub first_line: usize,
+    pub last_line: usize,
+    pub key: Option<String>,
+    pub text: String,
+    pub year: Option<i64>,
+    pub doi: Option<String>,
+    pub arxiv: Option<String>,
+    pub url: Option<String>,
+}
+
+static HTTP_URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https?://[^\s<>"]+"#).unwrap());
+
+/// Extracts cleaned text, year, DOI, arXiv id, and URL for each entry of a
+/// local reference list.
+pub fn extract_local_refs(content: &str, entries: &[LoadedEntry]) -> Vec<LocalRef> {
+    let lines = split(content);
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.first_line == 0 || entry.first_line > lines.len() {
+            continue;
+        }
+        let first = entry.first_line;
+        let last = entry.last_line.clamp(first, lines.len());
+        let slice = &lines[first - 1..last];
+        let joined: Vec<String> = slice
+            .iter()
+            .filter(|l| listed(l) && !is_page_number(l))
+            .map(|l| clean(l))
+            .collect();
+        let ref_text = text::squash(&joined.join(" "));
+        let mut doi = extract_entry_doi(slice);
+        let mut arxiv = extract_entry_arxiv(slice);
+        let url = extract_entry_url(&ref_text);
+        if doi.is_none()
+            && let Some(u) = &url
+            && let Some(r) = Ref::from_note_url(u)
+        {
+            match r {
+                Ref::Doi(d) => doi = Some(d.as_str().to_owned()),
+                Ref::Arxiv(a) => {
+                    if arxiv.is_none() {
+                        arxiv = Some(a.id);
+                    }
+                }
+            }
+        }
+        if arxiv.is_none()
+            && let Some(d) = doi.as_deref().and_then(Doi::parse)
+            && let Some(a) = d.arxiv()
+        {
+            arxiv = Some(a.id);
+        }
+        let url = url
+            .or_else(|| doi.as_ref().map(|d| format!("https://doi.org/{d}")))
+            .or_else(|| arxiv.as_ref().map(|a| format!("https://arxiv.org/abs/{a}")));
+        let year = extract_entry_year(&ref_text);
+        out.push(LocalRef {
+            first_line: first,
+            last_line: last,
+            key: entry.key.clone(),
+            text: ref_text,
+            year,
+            doi,
+            arxiv,
+            url,
+        });
+    }
+    out
+}
+
+fn extract_entry_doi(slice: &[&str]) -> Option<String> {
+    for (i, line) in slice.iter().enumerate() {
+        for m in DOI.find_iter(line) {
+            let trimmed = m.as_str().trim_end_matches(['.', ',', ';', ')', ']']);
+            if let Some(d) = Doi::parse(trimmed) {
+                return Some(d.as_str().to_owned());
+            }
+        }
+        if let (Some(tail), Some(word)) = (
+            DOI_TAIL.find(line.trim_end()),
+            slice.get(i + 1).and_then(|l| l.split_whitespace().next()),
+        ) {
+            let tail = tail.as_str();
+            let word = word.trim_end_matches(['.', ',', ';', ')', ']']);
+            let joined = format!("{tail}{word}");
+            let unhyphenated = tail.strip_suffix('-').map(|t| format!("{t}{word}"));
+            if let Some(d) =
+                Doi::parse(&joined).or_else(|| unhyphenated.as_deref().and_then(Doi::parse))
+            {
+                return Some(d.as_str().to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn extract_entry_arxiv(slice: &[&str]) -> Option<String> {
+    for line in slice {
+        for c in ARXIV.captures_iter(line) {
+            if let Ok(a) = ArxivId::parse(&c[1]) {
+                return Some(a.id);
+            }
+        }
+    }
+    None
+}
+
+fn extract_entry_url(text: &str) -> Option<String> {
+    HTTP_URL.find(text).map(|m| {
+        m.as_str()
+            .trim_end_matches(['.', ',', ';', ')', ']', '\''])
+            .to_owned()
+    })
+}
+
+fn extract_entry_year(text: &str) -> Option<i64> {
+    let m = YEAR.find(text)?.as_str();
+    let bytes = m.as_bytes();
+    for w in bytes.windows(4) {
+        if w.iter().all(u8::is_ascii_digit)
+            && let Ok(s) = std::str::from_utf8(w)
+            && let Ok(y) = s.parse::<i64>()
+            && (1900..=2099).contains(&y)
+        {
+            return Some(y);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2696,5 +2922,51 @@ Markets, pages 1–9.
         assert_eq!(list.split, "blank");
         let starts: Vec<usize> = list.entries.iter().map(|e| e.first_line).collect();
         assert_eq!(starts, [3, 5, 7, 11, 15, 19, 23]);
+    }
+
+    #[test]
+    fn reads_rendered_sidecar_and_extracts_local_refs() {
+        let dir = std::env::temp_dir().join(format!(
+            "papers-structure-local-refs-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = [
+            "1 Introduction",
+            "Body text.",
+            "References",
+            "[1] Alice Smith. 2024. Synthetic Widgets. 10.1234/",
+            "abc.5",
+            "[2] Bob Lee. 2025. Preprint Study. arXiv:2501.01234v2",
+            "[3] 馬衡：《漢石經集存》，科學出版社，1957年。",
+            "[4] Carol Wu. 2023. Working Paper. https://papers.ssrn.com/sol3/papers.cfm?abstract_id=7415198.",
+        ]
+        .join("\n");
+        let built = structure(&text, false, &Targets::default());
+        let sidecar_path = dir.join("a.txt.structure.json");
+        std::fs::write(&sidecar_path, built.render()).unwrap();
+        let loaded = read_sidecar(&sidecar_path).expect("sidecar reads");
+        assert_eq!(loaded.sha256, built.text.sha256);
+        let list = loaded.references.expect("references present");
+        assert_eq!(list.split, "numbered");
+        assert_eq!(list.entries.len(), 4);
+
+        let extracted = extract_local_refs(&text, &list.entries);
+        assert_eq!(extracted.len(), 4);
+        assert_eq!(extracted[0].year, Some(2024));
+        assert_eq!(extracted[0].doi.as_deref(), Some("10.1234/abc.5"));
+        assert_eq!(
+            extracted[0].url.as_deref(),
+            Some("https://doi.org/10.1234/abc.5")
+        );
+        assert_eq!(extracted[1].year, Some(2025));
+        assert_eq!(extracted[1].arxiv.as_deref(), Some("2501.01234"));
+        assert_eq!(extracted[2].year, Some(1957));
+        assert_eq!(extracted[2].doi, None);
+        assert_eq!(extracted[3].doi.as_deref(), Some("10.2139/ssrn.7415198"));
+        assert_eq!(extracted[3].year, Some(2023));
+        assert!(read_sidecar(&dir.join("missing.json")).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
