@@ -1,12 +1,15 @@
 //! Downloaded PDFs (untrusted data): detection, text extraction, and PDF links
 //! on open-access landing pages.
 
+use std::collections::BTreeSet;
 use std::io::{ErrorKind, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use pdf_extract::{Dictionary, Document, Object, ObjectId, content::Content};
 
 use crate::http::{host, resolve};
 
@@ -206,6 +209,344 @@ pub fn has_title(text: &str, title: &str) -> bool {
 /// Counts CJK letters (Han ideographs, kana, and Hangul) in `text`.
 pub fn cjk_count(text: &str) -> usize {
     text.chars().filter(|&c| crate::text::is_cjk(c)).count()
+}
+
+/// Whether `c` is a Unicode private-use code point (General Category `Co`:
+/// BMP PUA `U+E000..=U+F8FF`, Supplementary PUA-A `U+F0000..=U+FFFFD`, or
+/// Supplementary PUA-B `U+100000..=U+10FFFD`).
+pub fn is_private_use(c: char) -> bool {
+    matches!(
+        c as u32,
+        0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+    )
+}
+
+/// Counts Unicode private-use code points in `text`: `(occurrences, distinct)`.
+pub fn private_use_counts(text: &str) -> (usize, usize) {
+    let mut total = 0usize;
+    let mut distinct = BTreeSet::new();
+    for c in text.chars() {
+        if is_private_use(c) {
+            total += 1;
+            distinct.insert(c);
+        }
+    }
+    (total, distinct.len())
+}
+
+/// Warning describing private-use code points in extracted text, if any.
+pub fn private_use_warning(text: &str) -> Option<String> {
+    let (total, distinct) = private_use_counts(text);
+    match total {
+        0 => None,
+        1 => Some(
+            "extracted text contains 1 private-use code point (unmapped font glyph)".to_owned(),
+        ),
+        _ if distinct < total => Some(format!(
+            "extracted text contains {total} private-use code points \
+             ({distinct} distinct; unmapped font glyphs)"
+        )),
+        _ => Some(format!(
+            "extracted text contains {total} private-use code points (unmapped font glyphs)"
+        )),
+    }
+}
+
+/// Kind of hidden OCR text layer detected in a PDF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OcrLayer {
+    /// A `GlyphLessFont` (Tesseract / OCRmyPDF / Archive.org / CADAL).
+    GlyphLessFont,
+    /// Text drawn predominantly with PDF text rendering mode 3 (`3 Tr`,
+    /// invisible text).
+    InvisibleText,
+}
+
+impl OcrLayer {
+    pub fn warning(self) -> &'static str {
+        match self {
+            OcrLayer::GlyphLessFont => {
+                "PDF has a GlyphLessFont (invisible-text) layer; \
+                 extracted text is OCR of unknown quality"
+            }
+            OcrLayer::InvisibleText => {
+                "PDF has an invisible-text layer; extracted text is OCR of unknown quality"
+            }
+        }
+    }
+}
+
+/// Maximum number of pages inspected for invisible text (`3 Tr`).
+const OCR_SAMPLE_PAGES: usize = 20;
+/// Maximum Form XObject nesting depth inspected for invisible text.
+const MAX_XOBJECT_DEPTH: usize = 4;
+/// Maximum recursion depth when checking inline objects for `GlyphLessFont`.
+const MAX_FONT_DICT_DEPTH: usize = 16;
+
+/// Detects whether a PDF carries a hidden OCR text layer, either via a
+/// `GlyphLessFont` font entry or via text predominantly rendered with PDF text
+/// rendering mode 3 (`3 Tr`, invisible text). Returns `None` for normal PDFs
+/// or unreadable bytes without failing extraction.
+pub fn detect_ocr_layer(bytes: &[u8]) -> Option<OcrLayer> {
+    let parsed = guarded(|| -> Result<Option<OcrLayer>, pdf_extract::Error> {
+        let mut doc = Document::load_mem(bytes)?;
+        if doc.is_encrypted() {
+            let _ = doc.decrypt("");
+        }
+        if doc
+            .objects
+            .values()
+            .any(|obj| obj_has_glyphless_font(&doc, obj, MAX_FONT_DICT_DEPTH))
+        {
+            return Ok(Some(OcrLayer::GlyphLessFont));
+        }
+        if has_invisible_text_layer(&doc) {
+            return Ok(Some(OcrLayer::InvisibleText));
+        }
+        Ok(None)
+    });
+    match parsed {
+        Ok(found) => found,
+        Err(_) => raw_has_glyphless_font(bytes).then_some(OcrLayer::GlyphLessFont),
+    }
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    haystack
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+/// Fallback check on raw PDF bytes when `lopdf` cannot parse a malformed PDF.
+fn raw_has_glyphless_font(bytes: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"glyphlessfont";
+    bytes
+        .windows(NEEDLE.len() + 1)
+        .any(|w| matches!(w[0], b'/' | b'+') && w[1..].eq_ignore_ascii_case(NEEDLE))
+}
+
+fn obj_has_glyphless_font(doc: &Document, obj: &Object, depth: usize) -> bool {
+    match obj {
+        Object::Dictionary(dict) => dict_has_glyphless_font(doc, dict, depth),
+        Object::Stream(stream) => dict_has_glyphless_font(doc, &stream.dict, depth),
+        Object::Array(items) if depth > 0 => items
+            .iter()
+            .any(|item| obj_has_glyphless_font(doc, item, depth - 1)),
+        _ => false,
+    }
+}
+
+fn dict_has_glyphless_font(doc: &Document, dict: &Dictionary, depth: usize) -> bool {
+    for key in [&b"BaseFont"[..], &b"FontName"[..]] {
+        if let Ok(val) = dict.get(key)
+            && let Ok((_, Object::Name(name))) = doc.dereference(val)
+            && contains_ascii_ci(name, b"glyphlessfont")
+        {
+            return true;
+        }
+    }
+    depth > 0
+        && dict
+            .iter()
+            .any(|(_, val)| obj_has_glyphless_font(doc, val, depth - 1))
+}
+
+#[derive(Default)]
+struct TextRenderCounts {
+    total: usize,
+    invisible: usize,
+}
+
+fn sample_page_ids(doc: &Document) -> Vec<ObjectId> {
+    let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
+    if pages.len() <= OCR_SAMPLE_PAGES {
+        return pages;
+    }
+    let mut picked = Vec::with_capacity(OCR_SAMPLE_PAGES);
+    // Always inspect the first 5 pages, then sample evenly across the rest so
+    // a visible cover sheet followed by scanned pages is still caught.
+    let head = 5;
+    picked.extend_from_slice(&pages[..head]);
+    let rest = &pages[head..];
+    let slots = OCR_SAMPLE_PAGES - head;
+    for i in 0..slots {
+        let idx = i * rest.len() / slots;
+        picked.push(rest[idx]);
+    }
+    picked
+}
+
+fn has_invisible_text_layer(doc: &Document) -> bool {
+    let mut total_units = 0usize;
+    let mut invisible_units = 0usize;
+    let mut pages_with_text = 0usize;
+    let mut invisible_pages = 0usize;
+
+    for page_id in sample_page_ids(doc) {
+        let Ok(content_bytes) = doc.get_page_content(page_id) else {
+            continue;
+        };
+        let Ok(content) = Content::decode(&content_bytes) else {
+            continue;
+        };
+        let resources = page_resource_dicts(doc, page_id);
+        let mut page_counts = TextRenderCounts::default();
+        let mut tr = 0i64;
+        count_content_ops(doc, &content, &resources, &mut tr, 0, &mut page_counts);
+        total_units += page_counts.total;
+        invisible_units += page_counts.invisible;
+        if page_counts.total > 0 {
+            pages_with_text += 1;
+            if page_counts.invisible * 5 >= page_counts.total * 4 {
+                invisible_pages += 1;
+            }
+        }
+    }
+
+    invisible_units > 0
+        && (invisible_units * 2 >= total_units
+            || (pages_with_text > 0 && invisible_pages * 2 >= pages_with_text))
+}
+
+fn page_resource_dicts(doc: &Document, page_id: ObjectId) -> Vec<&Dictionary> {
+    let mut dicts = Vec::new();
+    if let Ok((inline, ids)) = doc.get_page_resources(page_id) {
+        if let Some(d) = inline {
+            dicts.push(d);
+        }
+        for id in ids {
+            if let Ok(d) = doc.get_dictionary(id) {
+                dicts.push(d);
+            }
+        }
+    }
+    dicts
+}
+
+fn lookup_xobject<'a>(
+    doc: &'a Document,
+    resources: &[&'a Dictionary],
+    name: &[u8],
+) -> Option<&'a pdf_extract::Stream> {
+    for res in resources {
+        let Ok(xobj_entry) = res.get(b"XObject") else {
+            continue;
+        };
+        let Ok((_, Object::Dictionary(xobjs))) = doc.dereference(xobj_entry) else {
+            continue;
+        };
+        let Ok(target) = xobjs.get(name) else {
+            continue;
+        };
+        if let Ok((_, Object::Stream(stream))) = doc.dereference(target)
+            && matches!(stream.dict.get(b"Subtype"), Ok(Object::Name(s)) if s == b"Form")
+        {
+            return Some(stream);
+        }
+    }
+    None
+}
+
+fn count_content_ops<'a>(
+    doc: &'a Document,
+    content: &Content,
+    resources: &[&'a Dictionary],
+    tr: &mut i64,
+    depth: usize,
+    counts: &mut TextRenderCounts,
+) {
+    let mut stack: Vec<i64> = Vec::new();
+    for op in &content.operations {
+        match op.operator.as_str() {
+            "q" => {
+                if stack.len() < 64 {
+                    stack.push(*tr);
+                }
+            }
+            "Q" => {
+                if let Some(prev) = stack.pop() {
+                    *tr = prev;
+                }
+            }
+            "Tr" => {
+                if let Some(mode) = op.operands.first().and_then(pdf_int) {
+                    *tr = mode;
+                }
+            }
+            "Tj" | "'" | "\"" => {
+                let len: usize = op
+                    .operands
+                    .iter()
+                    .filter_map(|o| match o {
+                        Object::String(bytes, _) => Some(bytes.len()),
+                        _ => None,
+                    })
+                    .sum();
+                counts.total += len;
+                if *tr == 3 {
+                    counts.invisible += len;
+                }
+            }
+            "TJ" => {
+                let len: usize = op
+                    .operands
+                    .iter()
+                    .filter_map(|o| match o {
+                        Object::Array(items) => Some(
+                            items
+                                .iter()
+                                .filter_map(|item| match item {
+                                    Object::String(bytes, _) => Some(bytes.len()),
+                                    _ => None,
+                                })
+                                .sum::<usize>(),
+                        ),
+                        _ => None,
+                    })
+                    .sum();
+                counts.total += len;
+                if *tr == 3 {
+                    counts.invisible += len;
+                }
+            }
+            "Do" if depth < MAX_XOBJECT_DEPTH => {
+                if let Some(Object::Name(name)) = op.operands.first()
+                    && let Some(form) = lookup_xobject(doc, resources, name)
+                {
+                    let form_bytes = form
+                        .decompressed_content()
+                        .unwrap_or_else(|_| form.content.clone());
+                    if let Ok(form_content) = Content::decode(&form_bytes) {
+                        let mut form_resources: Vec<&Dictionary> = Vec::new();
+                        if let Ok(res_obj) = form.dict.get(b"Resources")
+                            && let Ok((_, Object::Dictionary(d))) = doc.dereference(res_obj)
+                        {
+                            form_resources.push(d);
+                        }
+                        form_resources.extend_from_slice(resources);
+                        let mut form_tr = *tr;
+                        count_content_ops(
+                            doc,
+                            &form_content,
+                            &form_resources,
+                            &mut form_tr,
+                            depth + 1,
+                            counts,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn pdf_int(obj: &Object) -> Option<i64> {
+    match obj {
+        Object::Integer(n) => Some(*n),
+        Object::Real(f) if (*f - f.round()).abs() < 1e-6 => Some(f.round() as i64),
+        _ => None,
+    }
 }
 
 /// Minimum extra CJK characters in `pdftotext` over `pdf-extract` to flag loss.
@@ -1576,5 +1917,169 @@ pub(crate) mod tests {
             assert!(!is_signed_url(url), "expected clean: {url}");
             assert_eq!(stable_origin(given, url), url, "{url}");
         }
+    }
+
+    fn build_pdf(objs: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offs = Vec::new();
+        for obj in objs {
+            offs.push(out.len());
+            out.extend_from_slice(obj);
+        }
+        let xref = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes(),
+        );
+        for off in offs {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer << /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objs.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    fn single_page_pdf(font_obj: &[u8], stream: &str) -> Vec<u8> {
+        let objs = [
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n".to_vec(),
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n".to_vec(),
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n".to_vec(),
+            format!(
+                "4 0 obj << /Length {} >> stream\n{stream}\nendstream endobj\n",
+                stream.len()
+            )
+            .into_bytes(),
+            font_obj.to_vec(),
+        ];
+        build_pdf(&objs)
+    }
+
+    #[test]
+    fn detects_glyphless_font_and_invisible_text_ocr_layers() {
+        // Normal visible Helvetica PDF: no OCR layer.
+        let normal = single_page_pdf(
+            b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+            "BT /F1 12 Tf 72 720 Td (Normal born-digital paper text) Tj ET",
+        );
+        assert_eq!(detect_ocr_layer(&normal), None);
+
+        // Tesseract / Archive.org / CADAL GlyphLessFont.
+        let glyphless = single_page_pdf(
+            b"5 0 obj << /Type /Font /Subtype /Type0 /BaseFont /GlyphLessFont >> endobj\n",
+            "BT /F1 12 Tf 72 720 Td (OCR text) Tj ET",
+        );
+        assert_eq!(detect_ocr_layer(&glyphless), Some(OcrLayer::GlyphLessFont));
+        assert!(
+            OcrLayer::GlyphLessFont
+                .warning()
+                .contains("OCR of unknown quality")
+        );
+
+        // Subset-prefixed GlyphLessFont in a FontDescriptor.
+        let subset_glyphless = single_page_pdf(
+            b"5 0 obj << /Type /FontDescriptor /FontName /ABCDEF+GlyphLessFont >> endobj\n",
+            "BT /F1 12 Tf 72 720 Td (OCR text) Tj ET",
+        );
+        assert_eq!(
+            detect_ocr_layer(&subset_glyphless),
+            Some(OcrLayer::GlyphLessFont)
+        );
+
+        // Inline font dictionary (not an indirect object).
+        let inline_glyphless = build_pdf(&[
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n".to_vec(),
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n".to_vec(),
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /GlyphLessFont >> >> >> >> endobj\n".to_vec(),
+            b"4 0 obj << /Length 36 >> stream\nBT /F1 12 Tf 72 720 Td (OCR) Tj ET\nendstream endobj\n".to_vec(),
+        ]);
+        assert_eq!(
+            detect_ocr_layer(&inline_glyphless),
+            Some(OcrLayer::GlyphLessFont)
+        );
+
+        // Invisible text rendering mode (3 Tr) with a standard font (ABBYY / Acrobat OCR).
+        let invisible = single_page_pdf(
+            b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+            "BT /F1 12 Tf 3 Tr 72 720 Td [(Scanned ) -10 (OCR layer)] TJ ET",
+        );
+        assert_eq!(detect_ocr_layer(&invisible), Some(OcrLayer::InvisibleText));
+        assert!(
+            OcrLayer::InvisibleText
+                .warning()
+                .contains("OCR of unknown quality")
+        );
+
+        // Invisible text inside a Form XObject invoked via Do.
+        let form_stream = "BT /F1 12 Tf 3 Tr 72 720 Td (Hidden OCR in Form) Tj ET";
+        let form_pdf = build_pdf(&[
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n".to_vec(),
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n".to_vec(),
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /XObject << /Fm1 5 0 R >> >> >> endobj\n".to_vec(),
+            b"4 0 obj << /Length 12 >> stream\nq /Fm1 Do Q\nendstream endobj\n".to_vec(),
+            format!(
+                "5 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F1 6 0 R >> >> /Length {} >> stream\n{form_stream}\nendstream endobj\n",
+                form_stream.len()
+            )
+            .into_bytes(),
+            b"6 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n".to_vec(),
+        ]);
+        assert_eq!(detect_ocr_layer(&form_pdf), Some(OcrLayer::InvisibleText));
+
+        // Born-digital PDF with a tiny invisible watermark (q 3 Tr ... Q): must NOT warn.
+        let watermark = single_page_pdf(
+            b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+            "q BT /F1 10 Tf 3 Tr (wm) Tj ET Q BT /F1 12 Tf 72 720 Td (This is a normal born-digital paper with plenty of visible text.) Tj ET",
+        );
+        assert_eq!(detect_ocr_layer(&watermark), None);
+
+        // Malformed PDF bytes carrying /GlyphLessFont still fall back cleanly.
+        assert_eq!(
+            detect_ocr_layer(b"%PDF-1.4\n/BaseFont /GlyphLessFont\nnot a valid xref"),
+            Some(OcrLayer::GlyphLessFont)
+        );
+        assert_eq!(detect_ocr_layer(b"not a pdf"), None);
+    }
+
+    #[test]
+    fn counts_and_warns_on_private_use_code_points() {
+        assert_eq!(private_use_counts("plain text 禮記論語"), (0, 0));
+        assert_eq!(private_use_warning("plain text 禮記論語"), None);
+
+        // Exact boundaries of BMP PUA, PUA-A, PUA-B; noncharacters and neighbors excluded.
+        assert!(!is_private_use('\u{D7FF}'));
+        assert!(is_private_use('\u{E000}'));
+        assert!(is_private_use('\u{F8FF}'));
+        assert!(!is_private_use('\u{F900}'));
+        assert!(!is_private_use('\u{EFFFF}'));
+        assert!(is_private_use('\u{F0000}'));
+        assert!(is_private_use('\u{FFFFD}'));
+        assert!(!is_private_use('\u{FFFFE}'));
+        assert!(is_private_use('\u{100000}'));
+        assert!(is_private_use('\u{10FFFD}'));
+        assert!(!is_private_use('\u{10FFFE}'));
+
+        // Singular.
+        let one = private_use_warning("before \u{E001} after").unwrap();
+        assert!(one.contains("1 private-use code point"), "{one}");
+
+        // 林宏佳 2015 shape: 12 occurrences of 5 distinct BMP PUA characters.
+        let sample = "\u{E001}\u{E002}\u{E003}\u{E004}\u{E005}\
+                      \u{E001}\u{E002}\u{E003}\u{E004}\u{E005}\
+                      \u{E001}\u{E002} normal text";
+        assert_eq!(private_use_counts(sample), (12, 5));
+        let warn = private_use_warning(sample).unwrap();
+        assert!(warn.contains("12 private-use code points"), "{warn}");
+        assert!(warn.contains("5 distinct"), "{warn}");
+
+        // Supplementary planes counted too.
+        let supp = "a \u{F0000} b \u{10FFFD}";
+        assert_eq!(private_use_counts(supp), (2, 2));
+        let warn = private_use_warning(supp).unwrap();
+        assert!(warn.contains("2 private-use code points"), "{warn}");
+        assert!(!warn.contains("distinct"), "{warn}");
     }
 }
