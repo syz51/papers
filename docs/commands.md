@@ -19,6 +19,7 @@ Paths that `papers` prints (a result's `note`, a written stub, and registry `tex
 | `seen` | Is a work already in the registry or notes? Prints matching keys (resolving unmatched arXiv ids via arXiv metadata) | `papers seen 10.1234/abc` |
 | `registry build` | Parse the catalogue or notes into the registry, keeping tool-added state | `papers registry build` |
 | `registry check` | Duplicates, missing ids, bad dates, parse problems, as `rf.finding/1` | `papers registry check --format jsonl` |
+| `registry remove` | Delete registry entries whose key is no longer in the source (refuses keys still in the source) | `papers registry remove <key>` |
 | `registry merge` | Three-way by-key merge of `rf.reference/1` registries (`%O %A %B`) for Git | `papers registry merge %O %A %B` |
 | `registry attach` | Record a text file already in the project in an entry's `texts`, with its sha256, and update its manifest | `papers registry attach --key 12 --text sources/text/12.txt --origin <url> --extraction layout` |
 | `registry record-pdfs` | Record `pdf_sha256` for texts saved before `read` recorded it, when the saved PDF reproduces the text; no network request | `papers registry record-pdfs --dry-run` |
@@ -65,9 +66,18 @@ Paths that `papers` prints (a result's `note`, a written stub, and registry `tex
 - **Notes.** One Markdown file per paper, with YAML frontmatter.
   An entry's reading depth comes from the note's `status`: `read` gives `method` and `skimmed` gives `abstract`. `read` does not give `full`, because the status does not show that the whole text was read. `[papers] status_depth` replaces these values or maps other statuses. A `depth` field in the frontmatter wins over the status. It must be one of `metadata`, `abstract`, `method`, `full`, `artifact` or `reproduced`; otherwise the parse issue `depth-invalid` is reported and the entry keeps the depth already in the registry. A note with another status or no status keeps the depth already in the registry, or `null`.
 
-Every value comes from the text. When the text does not settle a value, it stays `null` and is reported as a parse issue. `registry build` prints each parse issue at error severity as `file:line: rule key: message`. It still writes the registry, so one bad entry does not hold back the others, and then exits 1. When an entry's main text cannot be read (`entry-missing`, `frontmatter-invalid`), each field the text no longer gives keeps its recorded value. Values the text still gives, such as a section's labelled lines, are updated. Warnings alone leave the exit code at 0. `--dry-run` reports the same issues and exit code without writing. A rebuild keeps tool-added state (`texts`, `verified`, and fields `papers` does not know) and warns about keys that have disappeared. Keys are never renumbered.
+Every value comes from the text. When the text does not settle a value, it stays `null` and is reported as a parse issue. `registry build` prints each parse issue at error severity as `file:line: rule key: message`. It still writes the registry, so one bad entry does not hold back the others, and then exits 1. When an entry's main text cannot be read (`entry-missing`, `frontmatter-invalid`), each field the text no longer gives keeps its recorded value. Values the text still gives, such as a section's labelled lines, are updated. Warnings alone leave the exit code at 0. `--dry-run` reports the same issues and exit code without writing. A rebuild keeps tool-added state (`texts`, `verified`, and fields `papers` does not know) and warns about keys that have disappeared (naming `papers registry remove`). Keys are never renumbered.
 
-Every write (`registry build`, `registry attach`, `registry record-pdfs`, `registry abstracts`, `verify --record`, `read --record`) takes an exclusive lock on `<registry>.lock` next to the registry, reads the registry afresh, applies its change, and replaces the file atomically. Long runs apply their results at the end, so concurrent runs do not overwrite each other's changes. The lock file holds no data; keep it out of version control.
+Every write (`registry build`, `registry remove`, `registry attach`, `registry record-pdfs`, `registry abstracts`, `verify --record`, `read --record`) takes an exclusive lock on `<registry>.lock` next to the registry, reads the registry afresh, applies its change, and replaces the file atomically. Long runs apply their results at the end, so concurrent runs do not overwrite each other's changes. The lock file holds no data; keep it out of version control.
+
+## `registry remove`
+
+`papers registry remove <key>... [--from catalogue|notes] [--catalogue <path>] [--registry <path>] [--dry-run]` deletes one or more entries whose keys are no longer given by the source (notes or catalogue), leaving every other entry and its `texts` unchanged.
+
+- If any named key is still present in the source, `registry remove` refuses with exit 1 and a message on stderr and writes nothing; delete or rename the note or catalogue section first.
+- If a named key is not in the registry, it exits 2 and writes nothing.
+- `--dry-run` prints what would be removed without writing.
+- Files on disk (saved texts, PDFs, manifests, cards) are not deleted.
 
 ## `registry check` rules
 

@@ -74,6 +74,7 @@ Run `papers <command> --help` for all flags. Global options: `--config <PATH>`, 
 | `stub` | Print or `--write` a paper note from the project template | `papers stub 2601.00001 --write` |
 | `registry build` | Parse a Markdown catalogue or paper notes into `references.jsonl`, preserving tool state | `papers registry build` |
 | `registry check` | Check duplicates, ids, dates, parse issues, and stale derivatives (`rf.finding/1`) | `papers registry check --format jsonl` |
+| `registry remove` | Delete registry entries whose key is no longer in the source (refuses keys still in the source) | `papers registry remove <key>` |
 | `registry merge` | Three-way by-key merge of `rf.reference/1` registries for Git (`%O %A %B`) | `papers registry merge %O %A %B` |
 | `registry attach` | Record a local text file in an entry's `texts` with its SHA-256 and manifest | `papers registry attach --key 12 --text sources/text/12.txt` |
 | `registry record-pdfs` | Backfill `pdf_sha256` from saved PDFs without network requests | `papers registry record-pdfs --dry-run` |
@@ -114,14 +115,14 @@ papers setup --global
 | Code | Meaning |
 | --- | --- |
 | `0` | Success. For `seen`, the work is in the archive. For `registry merge`, the merge was clean. |
-| `1` | A finding at error severity (`registry check`, `verify`, a parse issue in `registry build`, or `cite` with an unknown key), or a merge conflict in `registry merge`. For `card`, the card kept under 80% of its items and was not stored. For `seen`, the work is not in the archive. |
+| `1` | A finding at error severity (`registry check`, `verify`, a parse issue in `registry build`, or `cite` with an unknown key), a refusal in `registry remove` (key still in source), or a merge conflict in `registry merge`. For `card`, the card kept under 80% of its items and was not stored. For `seen`, the work is not in the archive. |
 | `2` | Usage error, I/O error, or a failed lookup. |
 
 ## Documentation
 
 | Document | Covers |
 | --- | --- |
-| [docs/commands.md](docs/commands.md) | Full subcommand details: registered-first output, `registry build`/`check`/`record-pdfs`/`abstracts`, `verify` rules, `read` & Docling second text, `card`, `bib`, and `cite` |
+| [docs/commands.md](docs/commands.md) | Full subcommand details: registered-first output, `registry build`/`check`/`remove`/`record-pdfs`/`abstracts`, `verify` rules, `read` & Docling second text, `card`, `bib`, and `cite` |
 | [docs/configuration.md](docs/configuration.md) | `research.toml` keys and defaults, environment variables, HTTP lookup cache, and turning cards off |
 | [docs/schemas.md](docs/schemas.md) | `rf.reference/1`, `rf.paper-structure/1`, `rf.paper-card/1`, and `rf.search/1` |
 | [docs/sources-and-citations.md](docs/sources-and-citations.md) | Network client, cross-process 429 cooldowns, arXiv OAI-PMH fallback, provider rate limits, and `ipsj` citation style |
