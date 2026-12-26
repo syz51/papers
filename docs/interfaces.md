@@ -25,6 +25,7 @@ text: <path>
 
 - A registered input prints the block and a blank line. `papers` makes no request for it, writes no search-log entry, and prints `papers: <input>: registered; not fetched (--refresh to fetch)` on stderr. The exit code is 0.
 - With the global `--refresh`, `fetch` prints the block and a blank line, then fetches and prints the metadata as for any other input.
+- Fetched metadata includes the abstract in text output by default (`--no-abstract` omits it; `--abstract` is accepted as a hidden no-op; `--json` always includes `abstract`).
 - `fetch --title <title>` does the same when an entry has the same normalised title.
 - With `--json`, the block is the line `{"input": <input>, "registered": {"key", "title", "depth", "duplicate_of", "texts": [{"path", "state"}]}}`. `state` is `ok`, `missing` or `changed`.
 

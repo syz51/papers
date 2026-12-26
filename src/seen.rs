@@ -4,6 +4,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::arxiv;
+use crate::atom::Paper;
 use crate::config::Config;
 use crate::id::ArxivId;
 use crate::notes;
@@ -17,7 +19,9 @@ pub struct Hit {
     pub key: String,
     /// `registry` or the note's path.
     pub origin: String,
-    /// The identifier that matched: `doi`, `arxiv`, `openalex`, `url`, or `title`.
+    /// The identifier that matched: `doi`, `arxiv`, `openalex`, `url`, `title`,
+    /// or `arxiv->doi` / `arxiv->title` when an arXiv id was resolved through
+    /// arXiv metadata.
     pub by: &'static str,
 }
 
@@ -172,6 +176,71 @@ impl Index {
         hits.sort_by(|a, b| key_order(&a.key, &b.key).then_with(|| a.origin.cmp(&b.origin)));
         hits
     }
+
+    /// Matches a resolved arXiv paper against the archive by its journal DOI(s)
+    /// (from `paper.doi` or `paper.journal_ref`) and by normalized title, tagging
+    /// each hit as `arxiv->doi` or `arxiv->title`. DOI matches win over title
+    /// matches for the same `(key, origin)`.
+    pub fn lookup_arxiv_paper(&self, paper: &Paper) -> Vec<Hit> {
+        let mut probes: Vec<(&'static str, String)> = Vec::new();
+        for text in paper.doi.iter().chain(paper.journal_ref.iter()) {
+            for token in text.split_whitespace() {
+                if let Some(doi) = Doi::parse(token)
+                    && doi.arxiv().is_none()
+                {
+                    let key = Ref::from_doi(doi).key();
+                    if !probes.iter().any(|(_, k)| k == &key) {
+                        probes.push(("arxiv->doi", key));
+                    }
+                }
+            }
+        }
+        if let Some(key) = title_key(&paper.title) {
+            probes.push(("arxiv->title", key));
+        }
+        let mut hits: Vec<Hit> = Vec::new();
+        for (by, k) in probes {
+            for (key, origin) in self.map.get(&k).into_iter().flatten() {
+                if !hits.iter().any(|h| &h.key == key && &h.origin == origin) {
+                    hits.push(Hit {
+                        key: key.clone(),
+                        origin: origin.clone(),
+                        by,
+                    });
+                }
+            }
+        }
+        hits.sort_by(|a, b| key_order(&a.key, &b.key).then_with(|| a.origin.cmp(&b.origin)));
+        hits
+    }
+}
+
+/// Looks up `query` in `index`; when it finds nothing and `query` names an
+/// arXiv id, fetches that paper's arXiv metadata and matches the archive by
+/// its DOI(s) and normalized title.
+pub fn lookup_or_resolve(
+    index: &Index,
+    query: &Query,
+    arxiv: &arxiv::Client,
+) -> Result<Vec<Hit>, String> {
+    let hits = index.lookup(query);
+    if !hits.is_empty() {
+        return Ok(hits);
+    }
+    let Some(raw_id) = query.arxiv.as_deref() else {
+        return Ok(hits);
+    };
+    let id = ArxivId::parse(raw_id)?;
+    match arxiv
+        .fetch(&[id])
+        .into_iter()
+        .next()
+        .expect("one result per arXiv id")
+    {
+        Ok(paper) => Ok(index.lookup_arxiv_paper(&paper)),
+        Err(e) if e.starts_with("not found") || e.starts_with("arXiv error:") => Ok(Vec::new()),
+        Err(e) => Err(format!("arXiv lookup failed for {raw_id}: {e}")),
+    }
 }
 
 /// The identifiers in user input: an arXiv id or URL, a DOI or DOI URL, an
@@ -302,5 +371,204 @@ mod tests {
         assert_eq!(i.lookup(&q)[0].by, "openalex");
         let by_url = parse_input("https://openalex.org/W77").unwrap();
         assert_eq!(i.lookup(&by_url)[0].by, "openalex");
+    }
+
+    fn atom_feed(entries: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">
+  <opensearch:totalResults>1</opensearch:totalResults>
+  {entries}
+</feed>"#
+        )
+    }
+
+    fn atom_entry(id: &str, title: &str, doi: Option<&str>, journal_ref: Option<&str>) -> String {
+        let doi_tag = doi
+            .map(|d| format!("<arxiv:doi>{d}</arxiv:doi>"))
+            .unwrap_or_default();
+        let jref_tag = journal_ref
+            .map(|j| format!("<arxiv:journal_ref>{j}</arxiv:journal_ref>"))
+            .unwrap_or_default();
+        format!(
+            r#"<entry>
+    <id>http://arxiv.org/abs/{id}v1</id>
+    <published>2025-05-26T00:00:00Z</published>
+    <updated>2025-05-26T00:00:00Z</updated>
+    <title>{title}</title>
+    <summary>A synthetic abstract.</summary>
+    <author><name>Ada Example</name></author>
+    <arxiv:primary_category term="cs.IR"/>
+    {doi_tag}
+    {jref_tag}
+  </entry>"#
+        )
+    }
+
+    #[test]
+    fn arxiv_lookup_resolves_doi_only_registry_entry_by_doi_and_title() {
+        use crate::http::{Http, response, serve};
+
+        let mut hirec = Reference::new("87".into());
+        hirec.ids.doi = Some("10.18653/v1/2025.findings-acl.855".into());
+        hirec.title = Some(
+            "Hierarchical Retrieval with Evidence Curation for Open-Domain Financial QA".into(),
+        );
+        let mut rare = Reference::new("157".into());
+        rare.ids.doi = Some("10.18653/v1/2026.acl-long.923".into());
+        rare.title = Some(
+            "RARE: Redundancy-Aware Retrieval Evaluation Framework for High-Similarity Corpora"
+                .into(),
+        );
+        let mut jref_only = Reference::new("201".into());
+        jref_only.ids.doi = Some("10.5555/journal.2025.42".into());
+        jref_only.title = Some("Different Published Title".into());
+
+        let mut idx = Index::default();
+        idx.add_registered(hirec);
+        idx.add_registered(rare);
+        idx.add_registered(jref_only);
+
+        let xml_headers = ["Content-Type: application/atom+xml"];
+        let (base, server) = serve(vec![
+            // 1. Matches by journal DOI (and title also differs slightly -> arxiv->doi).
+            response(
+                "200 OK",
+                &xml_headers,
+                &atom_feed(&atom_entry(
+                    "2505.20368",
+                    "Hierarchical Retrieval with Evidence Curation for Open-Domain Financial QA",
+                    Some("10.18653/v1/2025.findings-acl.855"),
+                    None,
+                )),
+            ),
+            // 2. No arXiv DOI; matches by normalized title -> arxiv->title.
+            response(
+                "200 OK",
+                &xml_headers,
+                &atom_feed(&atom_entry(
+                    "2604.19047",
+                    "RARE — Redundancy-Aware Retrieval Evaluation Framework for High-Similarity Corpora!",
+                    None,
+                    None,
+                )),
+            ),
+            // 3. No arxiv:doi tag, but journal_ref carries the DOI -> arxiv->doi.
+            response(
+                "200 OK",
+                &xml_headers,
+                &atom_feed(&atom_entry(
+                    "2505.99001",
+                    "Preprint Working Title",
+                    None,
+                    Some("Journal of Widgets 2025, doi:10.5555/journal.2025.42."),
+                )),
+            ),
+            // 4. Truly unregistered paper (exists on arXiv, not in registry).
+            response(
+                "200 OK",
+                &xml_headers,
+                &atom_feed(&atom_entry(
+                    "2601.88888",
+                    "Brand New Unseen Paper",
+                    Some("10.5555/unseen.1"),
+                    None,
+                )),
+            ),
+            // 5. Unknown arXiv id (empty feed -> not found -> unseen).
+            response("200 OK", &xml_headers, &atom_feed("")),
+        ]);
+        let http = Http::new();
+        let endpoint = format!("{base}/api/query");
+        let client = arxiv::Client::at(&http, &endpoint);
+
+        // Matched by DOI (deduplicated even though title also matches).
+        let hits = lookup_or_resolve(&idx, &parse_input("2505.20368v3").unwrap(), &client).unwrap();
+        assert_eq!(
+            hits,
+            vec![Hit {
+                key: "87".into(),
+                origin: REGISTRY.into(),
+                by: "arxiv->doi",
+            }]
+        );
+
+        // Matched by normalized title when arXiv has no DOI.
+        let hits = lookup_or_resolve(
+            &idx,
+            &parse_input("10.48550/arXiv.2604.19047").unwrap(),
+            &client,
+        )
+        .unwrap();
+        assert_eq!(
+            hits,
+            vec![Hit {
+                key: "157".into(),
+                origin: REGISTRY.into(),
+                by: "arxiv->title",
+            }]
+        );
+
+        // Matched by DOI embedded in journal_ref.
+        let hits = lookup_or_resolve(&idx, &parse_input("2505.99001").unwrap(), &client).unwrap();
+        assert_eq!(
+            hits,
+            vec![Hit {
+                key: "201".into(),
+                origin: REGISTRY.into(),
+                by: "arxiv->doi",
+            }]
+        );
+
+        // Truly unregistered arXiv id stays unseen.
+        assert!(
+            lookup_or_resolve(&idx, &parse_input("2601.88888").unwrap(), &client)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            lookup_or_resolve(&idx, &parse_input("2601.99999").unwrap(), &client)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Non-arXiv miss makes no HTTP request (queue is now empty).
+        assert!(
+            lookup_or_resolve(&idx, &parse_input("10.5555/nope.1").unwrap(), &client)
+                .unwrap()
+                .is_empty()
+        );
+
+        assert_eq!(server.join().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn direct_arxiv_hit_makes_no_network_request_and_transport_errors_propagate() {
+        use crate::http::{ATTEMPTS, Http, response, serve};
+
+        let mut direct = Reference::new("10".into());
+        direct.ids.arxiv = Some("2601.00001".into());
+        let mut idx = Index::default();
+        idx.add_registered(direct);
+
+        // Empty server: any request would fail the test.
+        let (base, server) = serve(Vec::new());
+        let http = Http::new();
+        let endpoint = format!("{base}/api/query");
+        let client = arxiv::Client::at(&http, &endpoint);
+        let hits = lookup_or_resolve(&idx, &parse_input("2601.00001").unwrap(), &client).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].key.as_str(), hits[0].by), ("10", "arxiv"));
+        assert!(server.join().unwrap().is_empty());
+
+        // Server error during fallback returns Err rather than silently reporting unseen.
+        let busy = || response("503 Service Unavailable", &["Retry-After: 0"], "");
+        let (base, server) = serve((0..ATTEMPTS).map(|_| busy()).collect());
+        let endpoint = format!("{base}/api/query");
+        let client = arxiv::Client::at(&http, &endpoint);
+        let err =
+            lookup_or_resolve(&idx, &parse_input("2601.77777").unwrap(), &client).unwrap_err();
+        assert!(err.contains("arXiv lookup failed for 2601.77777"), "{err}");
+        assert_eq!(server.join().unwrap().len(), ATTEMPTS as usize);
     }
 }

@@ -12,9 +12,9 @@ Paths that `papers` prints (a result's `note`, a written stub, and registry `tex
 
 | Command | What it does | Example |
 | --- | --- | --- |
-| `fetch` | Metadata for arXiv ids, DOIs, SSRN/NBER URLs, OpenAlex work ids (`openalex:W…`), or `--title` | `papers fetch 2601.00001 10.1234/abc` |
+| `fetch` | Metadata and abstract for arXiv ids, DOIs, SSRN/NBER URLs, OpenAlex work ids (`openalex:W…`), or `--title` | `papers fetch 2601.00001 10.1234/abc` |
 | `search` | Search arXiv (default), OpenAlex, DBLP, Semantic Scholar, or CiNii Research | `papers search --source openalex "retrieval evaluation" --since 2024-01-01` |
-| `seen` | Is a work already in the registry or notes? Prints matching keys | `papers seen 10.1234/abc` |
+| `seen` | Is a work already in the registry or notes? Prints matching keys (resolving unmatched arXiv ids via arXiv metadata) | `papers seen 10.1234/abc` |
 | `registry build` | Parse the catalogue or notes into the registry, keeping tool-added state | `papers registry build` |
 | `registry check` | Duplicates, missing ids, bad dates, parse problems, as `rf.finding/1` | `papers registry check --format jsonl` |
 | `registry merge` | Three-way by-key merge of `rf.reference/1` registries (`%O %A %B`) for Git | `papers registry merge %O %A %B` |
@@ -37,12 +37,14 @@ Paths that `papers` prints (a result's `note`, a written stub, and registry `tex
 
 `fetch`, `read` and `search` report a paper that the registry already holds before anything else, so that nobody fetches or reads it twice. [interfaces.md](interfaces.md#registered-papers-first) defines the exact lines.
 
-- `papers fetch <ref>` for a registered paper prints its key, depth, title and each recorded text path, makes no request, and exits 0. `--refresh` fetches the metadata too.
+- `papers fetch <ref>` for a registered paper prints its key, depth, title and each recorded text path, makes no request, and exits 0. `--refresh` fetches the metadata too. For fetched papers, text output includes the abstract by default (`--no-abstract` omits it; `--json` always includes `abstract`).
 
   ```text
   registered: key 87 · depth full · A Synthetic Title
   text: sources/text/87.txt
   ```
+
+- `papers seen <ref>` checks the registry and notes locally first (`doi`, `arxiv`, `openalex`, `url`, or `title`). When an arXiv id (or `10.48550/arXiv.<id>` DOI) has no local match, it fetches the paper's arXiv metadata (cached for 7 days, with OAI-PMH fallback) and matches the archive by its journal DOI (`arxiv->doi`) or normalized title (`arxiv->title`).
 
 - `papers read <ref>` prints the same block. When a recorded text still has its recorded sha256, `read` prints its path and manifest and downloads nothing. `--force` downloads.
 - `papers fetch` and `papers stub` take an OpenAlex work id as `openalex:W2345273518`, as its `https://openalex.org/…` URL, or as a bare `W2345273518`, for a work that has no DOI or arXiv id. `papers stub --title "<title>"` takes the OpenAlex work whose title is equal after normalisation; when none is, it lists the closest works by id and writes nothing. When several works have that title, it lists them too. Such a stub holds the id in an `openalex` line, and its `url` is the DOI, else the OpenAlex page. When the first author's name or the title has no Latin letters, the stub's `id` line carries a TODO, because the note id needs a romanisation by hand; `--write` then refuses, so print the stub and save it under the id you choose.

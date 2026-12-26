@@ -103,9 +103,13 @@ enum Command {
         /// Do not append this lookup to the search log ([papers] search_log).
         #[arg(long)]
         no_log: bool,
-        /// Include abstracts in text output (JSON always includes them).
-        #[arg(long = "abstract")]
+        /// Include abstracts in text output (the default for `fetch`; accepted
+        /// for compatibility, and JSON always includes them).
+        #[arg(long = "abstract", hide = true)]
         with_abstract: bool,
+        /// Omit abstracts from text output (JSON always includes them).
+        #[arg(long = "no-abstract", conflicts_with = "with_abstract")]
+        no_abstract: bool,
         /// One JSON object per line.
         #[arg(long)]
         json: bool,
@@ -206,7 +210,9 @@ enum Command {
         format: finding::Format,
     },
     /// Report whether a work is already in the registry or notes, by DOI, arXiv id,
-    /// URL, or normalized title; prints matching keys. Exit 0 if seen, 1 if not.
+    /// URL, or normalized title; prints matching keys. When an arXiv id has no local
+    /// match, resolves its arXiv metadata and matches by DOI or normalized title.
+    /// Exit 0 if seen, 1 if not.
     Seen {
         #[arg(
             required_unless_present = "title",
@@ -1101,11 +1107,12 @@ fn main() -> ExitCode {
             refs,
             title,
             no_log,
-            with_abstract,
+            with_abstract: _,
+            no_abstract,
             json,
         } => {
             let out = Output {
-                with_abstract,
+                with_abstract: !no_abstract,
                 json,
                 log: !no_log,
             };
@@ -1228,7 +1235,13 @@ fn main() -> ExitCode {
             reference,
             title,
             json,
-        } => seen(&config, reference.as_deref(), title.as_deref(), json),
+        } => seen(
+            &Client::new(&http),
+            &config,
+            reference.as_deref(),
+            title.as_deref(),
+            json,
+        ),
         Command::Refs { args } => citations(&http, &config, graph::Direction::Refs, &args),
         Command::CitedBy { args, since, sort } => citations(
             &http,
@@ -1487,6 +1500,7 @@ fn cite_docs(config: &config::Config, o: &CiteOptions) -> Result<bool, String> {
 }
 
 fn seen(
+    arxiv: &Client,
     config: &config::Config,
     reference: Option<&str>,
     title: Option<&str>,
@@ -1507,7 +1521,7 @@ fn seen(
             ..seen::Query::default()
         },
     };
-    let hits = index.lookup(&query);
+    let hits = seen::lookup_or_resolve(&index, &query, arxiv)?;
     for h in &hits {
         if json {
             println!("{}", serde_json::to_string(h).expect("hits serialize"));
@@ -1892,7 +1906,7 @@ fn paper_text(
     if let Some(p) = note {
         out += &format!("\nnote: {p}");
     }
-    if with_abstract {
+    if with_abstract && !paper.abstract_text.is_empty() {
         out += &format!("\n{}", paper.abstract_text);
     }
     out + "\n"
@@ -6507,6 +6521,69 @@ mod tests {
 
     #[test]
     fn parses_fetch_title_and_read() {
+        Cli::command().debug_assert();
+        let cli = Cli::try_parse_from(["papers", "fetch", "2402.18031"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Fetch {
+                no_abstract: false,
+                with_abstract: false,
+                ..
+            }
+        ));
+        let cli = Cli::try_parse_from(["papers", "fetch", "--abstract", "2402.18031"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Fetch {
+                no_abstract: false,
+                with_abstract: true,
+                ..
+            }
+        ));
+        let cli = Cli::try_parse_from(["papers", "fetch", "--no-abstract", "2402.18031"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Fetch {
+                no_abstract: true,
+                with_abstract: false,
+                ..
+            }
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "papers",
+                "fetch",
+                "--abstract",
+                "--no-abstract",
+                "2402.18031"
+            ])
+            .is_err()
+        );
+        let paper = Paper {
+            id: "2402.18031".into(),
+            version: 1,
+            title: "Corpus-Steered Query Expansion".into(),
+            authors: vec!["Ada Example".into()],
+            published: "2024-02-28".into(),
+            updated: "2024-02-28".into(),
+            primary_category: "cs.IR".into(),
+            categories: vec!["cs.IR".into()],
+            journal_ref: None,
+            doi: None,
+            comment: None,
+            abstract_text: "A concrete abstract sentence.".into(),
+            abs_url: "https://arxiv.org/abs/2402.18031".into(),
+        };
+        let text = paper_text(&paper, None, None, true, false);
+        assert!(text.contains("A concrete abstract sentence."), "{text}");
+        let compact = paper_text(&paper, None, None, false, false);
+        assert!(
+            !compact.contains("A concrete abstract sentence."),
+            "{compact}"
+        );
+        let json_line: serde_json::Value =
+            serde_json::from_str(&paper_text(&paper, None, None, false, true)).unwrap();
+        assert_eq!(json_line["abstract"], "A concrete abstract sentence.");
         let cli =
             Cli::try_parse_from(["papers", "fetch", "--title", "Crypto Carry", "--json"]).unwrap();
         let Command::Fetch {
