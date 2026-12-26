@@ -13,6 +13,8 @@ use std::path::{Component, Path, PathBuf};
 use serde::Deserialize;
 
 pub const FILE_NAME: &str = "research.toml";
+/// Environment variable overriding `[papers] cache_dir` (overridden by `--cache-dir`).
+pub const CACHE_DIR_VAR: &str = "PAPERS_CACHE_DIR";
 
 #[derive(Debug, Default, Deserialize)]
 struct RawFile {
@@ -233,6 +235,12 @@ impl Config {
         self.notes = notes;
     }
 
+    /// Replaces the cache directory (the `--cache-dir` flag or `PAPERS_CACHE_DIR`),
+    /// resolving a relative path against `cwd`.
+    pub fn set_cache_dir(&mut self, cache_dir: &Path, cwd: &Path) {
+        self.cache_dir = normalize(&cwd.join(cache_dir));
+    }
+
     /// `path` relative to the project root when inside it, else as given.
     pub fn display(&self, path: &Path) -> String {
         path.strip_prefix(&self.root)
@@ -385,5 +393,15 @@ mod tests {
             Path::new("/a/_t/p.md")
         );
         assert_eq!(normalize(Path::new("../x")), Path::new("../x"));
+    }
+
+    #[test]
+    fn set_cache_dir_resolves_relative_and_absolute_paths() {
+        let cwd = Path::new("/work/repo");
+        let mut c = Config::resolve(None, cwd.into(), RawFile::default());
+        c.set_cache_dir(Path::new("../shared-cache"), cwd);
+        assert_eq!(c.cache_dir, Path::new("/work/shared-cache"));
+        c.set_cache_dir(Path::new("/tmp/papers-cache"), cwd);
+        assert_eq!(c.cache_dir, Path::new("/tmp/papers-cache"));
     }
 }

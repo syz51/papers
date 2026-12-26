@@ -39,12 +39,13 @@ For details on `docling`, `card_command`, `status_depth`, `cite_patterns`, and `
 | `OPENALEX_API_KEY` | OpenAlex API key. On macOS, it falls back to the login Keychain item `papers-openalex-api-key`. The key is sent in the `Authorization` header and is never printed, logged or cached. |
 | `S2_API_KEY` | Optional Semantic Scholar key, sent as `x-api-key`. |
 | `CINII_APPID` | CiNii Research application id, required by `search --source cinii`. It is redacted from error messages. |
+| `PAPERS_CACHE_DIR` | Overrides the HTTP response cache directory (`[papers] cache_dir`, default `<state_dir>/papers/cache`). `--cache-dir` overrides this variable. |
 | `PAPERS_LOCK_DIR` | Folder for the per-host throttle lock files and `.cooldown` files. The default is `~/Library/Caches/papers-research-tool` on macOS, or the XDG cache folder elsewhere. |
 | `PAPERS_CHROME` | Chromium binary for `read`'s browser retry. |
 
 ## Cache
 
-`verify`, `fetch` and the citation-graph commands cache successful API lookups under `<cache_dir>/http/<host>/<sha256 of URL>.json` for 7 days. `--refresh` bypasses the cache.
+`verify`, `fetch` and the citation-graph commands cache successful API lookups under `<cache_dir>/http/<host>/<sha256 of URL>.json` for 7 days. `--refresh` bypasses the cache. `--cache-dir <DIR>` (or `PAPERS_CACHE_DIR`) redirects the cache outside a repository checkout; combined with `--no-log`, read-only runs write nothing under the project root.
 
 Searches and PDF downloads are never cached. API keys travel in headers and never appear in cached URLs.
 

@@ -6,6 +6,8 @@ Paths that `papers` prints (a result's `note`, a written stub, and registry `tex
 
 - `--config <PATH>`: use this `research.toml`.
 - `--papers <DIR>`: the notes directory.
+- `--cache-dir <DIR>`: HTTP response cache directory (overrides `PAPERS_CACHE_DIR` and `[papers] cache_dir`).
+- `--max-wait <SECONDS>`: maximum seconds to wait on rate limits, retries, and slow requests (default: `90` for `search`, unlimited for other commands).
 - `--refresh`: ignore cached API responses, and fetch a registered paper too.
 
 ## Subcommand reference
@@ -52,6 +54,7 @@ Paths that `papers` prints (a result's `note`, a written stub, and registry `tex
 - `papers refs` accepts a registry key (as `--key <KEY>` or a positional key) and `--source local`. For a registry key, or when OpenAlex and Semantic Scholar both return no references for a registered paper, `refs` reads the structure sidecar's reference list (building it first if missing or stale), prints each entry with `local:<path>:<lines>` and the same `seen:` marking, and names the local text on stderr. When no references are found, the error or empty summary names this fallback.
 - `papers search` prints the time and result count of the last run of the same search, from the search log, on stderr. The same search has the same source, query and `--since`, and for arXiv the same `--category`: `papers: searched before: last run 2026-11-07T03:00:00Z, 20 results (1 run of this arxiv query in .research/papers/search.jsonl)`.
 - `papers search` on arXiv AND-s plain words. When such a search of two or more words finds nothing, it says so on stderr and names the retries: fewer words, `ti:`/`abs:` field syntax, or `--source openalex` (with `--since` or `--category`, it names those filters too).
+- `papers search` bounds its total retry, cooldown, throttle, and request wait to 90 seconds by default (`--max-wait <SECONDS>` overrides it, and also works on other commands). When a rate limit or retry would exceed that limit, `papers` exits 2 with a message saying it is rate-limited and to re-run later. Pass `--no-log` with `--cache-dir <DIR>` or `PAPERS_CACHE_DIR` to keep `papers` from writing inside a repository checkout.
 
 ## `registry build`
 
