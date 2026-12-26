@@ -4,11 +4,12 @@
 //! OAI-PMH interface, one record per request, so a run can still finish.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use jiff::civil::Date;
 
 use crate::atom::{Feed, Paper, parse_feed};
-use crate::http::{ATTEMPTS, Get, Http, is_rate_limited};
+use crate::http::{ATTEMPTS, COOLDOWN_BASE_S, Get, Http, is_rate_limited};
 use crate::id::ArxivId;
 use crate::text::squash;
 
@@ -53,6 +54,19 @@ pub struct Client<'a> {
 struct Reply {
     status: u16,
     body: String,
+    rate_limited: bool,
+    rate_limit_wait: Duration,
+}
+
+/// Result of an arXiv search.
+#[derive(Debug, Clone)]
+pub struct SearchResult {
+    pub total: u64,
+    pub papers: Vec<Paper>,
+    /// True when arXiv returned 0 results after an HTTP 429 retry and still
+    /// returned 0 after retrying once (or could not retry within the wait
+    /// budget), so the zero may be false.
+    pub rate_limited_zero: bool,
 }
 
 impl<'a> Client<'a> {
@@ -89,6 +103,8 @@ impl<'a> Client<'a> {
         Ok(Reply {
             status: reply.status,
             body: reply.text(),
+            rate_limited: reply.rate_limited,
+            rate_limit_wait: reply.rate_limit_wait,
         })
     }
 
@@ -290,10 +306,12 @@ impl<'a> Client<'a> {
     }
 
     /// Runs a search, paging at ≤100 results; returns the total match count and up to `max` papers.
-    pub fn search(&self, query: &str, sort: Sort, max: usize) -> Result<(u64, Vec<Paper>), String> {
+    pub fn search(&self, query: &str, sort: Sort, max: usize) -> Result<SearchResult, String> {
         let mut papers = Vec::new();
         let mut total = None;
         let mut empty_pages = 0;
+        let mut retried_rate_limited_zero = false;
+        let mut rate_limited_zero = false;
         while papers.len() < max {
             let page = (max - papers.len()).min(MAX_PER_REQUEST);
             let url = search_url(self.endpoint, query, sort, papers.len(), page);
@@ -303,8 +321,46 @@ impl<'a> Client<'a> {
                 return Err(describe_errors(&feed, &url));
             }
             let reported = feed.total.unwrap_or(0);
-            total = Some(total.unwrap_or(reported));
             let got = feed.papers.len();
+            if reported == 0 && got == 0 && (reply.rate_limited || retried_rate_limited_zero) {
+                if !retried_rate_limited_zero {
+                    retried_rate_limited_zero = true;
+                    // Stay inside the search wait bound: cap the extra cooldown
+                    // wait at COOLDOWN_BASE_S and skip the retry if the budget
+                    // cannot fit it.
+                    let wait = reply
+                        .rate_limit_wait
+                        .min(Duration::from_secs(COOLDOWN_BASE_S));
+                    let can_retry = self.http.wait_in_budget(wait, || {
+                        if wait.is_zero() {
+                            eprintln!(
+                                "papers: arXiv returned 0 results after HTTP 429; retrying once"
+                            );
+                        } else {
+                            eprintln!(
+                                "papers: arXiv returned 0 results after HTTP 429; waiting {}s \
+                                 before retrying once",
+                                wait.as_millis().div_ceil(1000)
+                            );
+                        }
+                    });
+                    if can_retry {
+                        continue;
+                    }
+                }
+                if papers.is_empty() {
+                    rate_limited_zero = true;
+                } else {
+                    eprintln!(
+                        "papers: warning: arXiv rate-limited page at offset {}; \
+                         results may be incomplete",
+                        papers.len()
+                    );
+                }
+                break;
+            }
+            retried_rate_limited_zero = false;
+            total = Some(total.unwrap_or(reported));
             papers.extend(feed.papers);
             if (papers.len() as u64) >= reported {
                 break;
@@ -322,7 +378,11 @@ impl<'a> Client<'a> {
                 eprintln!("papers: empty page at offset {}; retrying", papers.len());
             }
         }
-        Ok((total.unwrap_or(0), papers))
+        Ok(SearchResult {
+            total: total.unwrap_or(0),
+            papers,
+            rate_limited_zero,
+        })
     }
 }
 
@@ -877,6 +937,119 @@ mod tests {
             build_query("ti:lvr", &[], since),
             "(ti:lvr) AND (submittedDate:[202601010000 TO 999912312359])"
         );
+    }
+
+    #[test]
+    fn search_retries_once_on_empty_feed_after_429_and_flags_persisting_zero() {
+        use crate::http::{response, serve};
+        let empty = || {
+            response(
+                "200 OK",
+                &["Content-Type: application/atom+xml"],
+                include_str!("../tests/fixtures/arxiv-empty.xml"),
+            )
+        };
+        let (base, server) = serve(vec![
+            response("429 Too Many Requests", &["Retry-After: 0"], ""),
+            empty(),
+            empty(),
+        ]);
+        let http = Http::new().with_max_wait(Duration::from_secs(30));
+        let endpoint = format!("{base}/api/query");
+        let found = Client::at(&http, &endpoint)
+            .search("all:synthetic", Sort::Submitted, 10)
+            .unwrap();
+        assert_eq!(server.join().unwrap().len(), 3);
+        assert_eq!(found.total, 0);
+        assert!(found.papers.is_empty());
+        assert!(found.rate_limited_zero);
+    }
+
+    #[test]
+    fn search_recovers_when_retry_after_429_zero_returns_papers() {
+        use crate::http::{response, serve};
+        let one_paper = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"
+      xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/"
+      xmlns:arxiv="http://arxiv.org/schemas/atom">
+  <opensearch:totalResults>1</opensearch:totalResults>
+  <entry>
+    <id>http://arxiv.org/abs/2601.99901v1</id>
+    <published>2026-01-05T00:00:00Z</published>
+    <updated>2026-01-05T00:00:00Z</updated>
+    <title>Recovered Paper</title>
+    <summary>Abstract text.</summary>
+    <author><name>Ann Lee</name></author>
+    <arxiv:primary_category term="cs.IR"/>
+    <category term="cs.IR"/>
+  </entry>
+</feed>"#;
+        let (base, server) = serve(vec![
+            response("429 Too Many Requests", &["Retry-After: 0"], ""),
+            response(
+                "200 OK",
+                &["Content-Type: application/atom+xml"],
+                include_str!("../tests/fixtures/arxiv-empty.xml"),
+            ),
+            response("200 OK", &["Content-Type: application/atom+xml"], one_paper),
+        ]);
+        let http = Http::new().with_max_wait(Duration::from_secs(30));
+        let endpoint = format!("{base}/api/query");
+        let found = Client::at(&http, &endpoint)
+            .search("all:synthetic", Sort::Submitted, 10)
+            .unwrap();
+        assert_eq!(server.join().unwrap().len(), 3);
+        assert_eq!(found.total, 1);
+        assert_eq!(found.papers.len(), 1);
+        assert_eq!(found.papers[0].id, "2601.99901");
+        assert!(!found.rate_limited_zero);
+    }
+
+    #[test]
+    fn search_retry_after_429_zero_stays_within_wait_budget() {
+        use crate::http::{response, serve};
+        use std::time::Instant;
+        let empty = || {
+            response(
+                "200 OK",
+                &["Content-Type: application/atom+xml"],
+                include_str!("../tests/fixtures/arxiv-empty.xml"),
+            )
+        };
+        // Budget of 4s fits a 1s 429 cooldown + a 1s retry cooldown with room
+        // for scheduler jitter.
+        let (base_fit, server_fit) = serve(vec![
+            response("429 Too Many Requests", &["Retry-After: 1"], ""),
+            empty(),
+            empty(),
+        ]);
+        let http_fit = Http::new().with_max_wait(Duration::from_secs(4));
+        let start = Instant::now();
+        let found = Client::at(&http_fit, &format!("{base_fit}/api/query"))
+            .search("all:synthetic", Sort::Submitted, 10)
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(1800), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert_eq!(server_fit.join().unwrap().len(), 3);
+        assert!(found.rate_limited_zero);
+
+        // Budget of 1.5s fits the first 1s 429 cooldown (~1s) but leaves ~0.5s
+        // (<1s), so the extra retry wait is skipped instead of exceeding
+        // --max-wait, while still flagging the suspect zero.
+        let (base_tight, server_tight) = serve(vec![
+            response("429 Too Many Requests", &["Retry-After: 1"], ""),
+            empty(),
+        ]);
+        let http_tight = Http::new().with_max_wait(Duration::from_millis(1500));
+        let start = Instant::now();
+        let found = Client::at(&http_tight, &format!("{base_tight}/api/query"))
+            .search("all:synthetic", Sort::Submitted, 10)
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        assert_eq!(server_tight.join().unwrap().len(), 2);
+        assert!(found.rate_limited_zero);
     }
 
     #[test]

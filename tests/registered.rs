@@ -87,3 +87,33 @@ fn read_prints_the_block_then_the_recorded_text_and_its_manifest_last() {
     assert!(!dir.join("sources").exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn read_with_out_on_registered_id_notes_that_out_was_not_used() {
+    let dir = project("read-out");
+    let out_dir = dir.join("custom-out");
+    let out_str = out_dir.to_str().unwrap();
+    let out = papers(&dir, &["read", "2601.00001", "--out", out_str]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 5, "{text}");
+    assert_eq!(format!("{}\n{}\n", lines[0], lines[1]), BLOCK);
+    assert_eq!(
+        lines[2],
+        "already have texts/87.txt (sha256 matches); not downloading (--force to fetch again)"
+    );
+    assert_eq!(
+        lines[3],
+        format!("--out {out_str} was not used; recorded text is at texts/87.txt")
+    );
+    let manifest: serde_json::Value = serde_json::from_str(lines[4]).unwrap();
+    assert_eq!(manifest["path"], "texts/87.txt");
+    assert_eq!(manifest["sha256"], TEXT_SHA256);
+    assert!(!out_dir.exists(), "should not write to --out");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
