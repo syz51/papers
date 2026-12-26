@@ -2499,6 +2499,9 @@ fn fetch_title(
     Ok(true)
 }
 
+const ARXIV_RATE_LIMITED_ZERO_WARNING: &str =
+    "papers: warning: arXiv rate-limited this run; 0 results may be false, re-run later";
+
 fn search(
     client: &Client,
     config: &config::Config,
@@ -2521,7 +2524,14 @@ fn search(
             since: None,
         },
     );
-    let (total, results) = client.search(query, sort, max)?;
+    let found = client.search(query, sort, max)?;
+    let (total, results) = (found.total, found.papers);
+    if found.rate_limited_zero {
+        for line in result_lines(query, total, results.len(), hint, true) {
+            eprintln!("{line}");
+        }
+        return Ok(false);
+    }
     let index = seen::Index::load(config)?;
     log_searches(config, out, &index, |index| {
         let found: Vec<searchlog::Found> = results.iter().map(paper_found).collect();
@@ -2529,7 +2539,7 @@ fn search(
         params["total"] = total.into();
         vec![searchlog::Entry::new("arxiv", words, params, &found, index)]
     })?;
-    for line in result_lines(query, total, results.len(), hint) {
+    for line in result_lines(query, total, results.len(), hint, false) {
         eprintln!("{line}");
     }
     for paper in &results {
@@ -2543,13 +2553,24 @@ fn search(
     Ok(true)
 }
 
-/// The stderr lines after an arXiv search: the result count, then `hint` when
-/// nothing matched.
-fn result_lines(query: &str, total: u64, shown: usize, hint: Option<&str>) -> Vec<String> {
+/// The stderr lines after an arXiv search: the result count, then either the
+/// rate-limit warning (when 0 results followed a 429) or `hint` when nothing
+/// matched.
+fn result_lines(
+    query: &str,
+    total: u64,
+    shown: usize,
+    hint: Option<&str>,
+    rate_limited_zero: bool,
+) -> Vec<String> {
     let mut lines = vec![format!(
         "papers: {total} results for {query} (showing {shown})"
     )];
-    lines.extend(hint.filter(|_| total == 0).map(str::to_owned));
+    if rate_limited_zero {
+        lines.push(ARXIV_RATE_LIMITED_ZERO_WARNING.to_owned());
+    } else {
+        lines.extend(hint.filter(|_| total == 0).map(str::to_owned));
+    }
     lines
 }
 
@@ -3765,6 +3786,13 @@ fn read(
             "already have {} (sha256 matches); not downloading (--force to fetch again)",
             text.path
         );
+        if let Some(dir) = &o.out {
+            println!(
+                "--out {} was not used; recorded text is at {}",
+                dir.display(),
+                text.path
+            );
+        }
         println!("{}", serde_json::to_string(&text).expect("texts serialize"));
         return Ok(true);
     }
@@ -6183,11 +6211,18 @@ mod tests {
         let endpoint = format!("{base}/api/query");
         let query = arxiv::build_query("funding rate", &[], None);
         let hint = arxiv::and_hint("funding rate", &[], None);
-        let (total, papers) = Client::at(&http, &endpoint)
+        let found = Client::at(&http, &endpoint)
             .search(&query, Sort::Submitted, 20)
             .unwrap();
+        assert!(!found.rate_limited_zero);
         server.join().unwrap();
-        let lines = result_lines(&query, total, papers.len(), hint.as_deref());
+        let lines = result_lines(
+            &query,
+            found.total,
+            found.papers.len(),
+            hint.as_deref(),
+            false,
+        );
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert_eq!(
             lines[0],
@@ -6195,7 +6230,62 @@ mod tests {
         );
         assert!(lines[1].contains("plain words are AND-ed"), "{}", lines[1]);
         // A search with results prints only its count.
-        assert_eq!(result_lines(&query, 3, 3, hint.as_deref()).len(), 1);
+        assert_eq!(result_lines(&query, 3, 3, hint.as_deref(), false).len(), 1);
+    }
+
+    #[test]
+    fn search_flags_zero_result_after_429_with_warning_exit_1_and_no_log() {
+        let (dir, config) = registered_project("search-429-zero");
+        let empty = || {
+            http::response(
+                "200 OK",
+                &["Content-Type: application/atom+xml"],
+                include_str!("../tests/fixtures/arxiv-empty.xml"),
+            )
+        };
+        let limited = || http::response("429 Too Many Requests", &["Retry-After: 0"], "");
+        let query = arxiv::build_query("funding rate", &[], None);
+        let hint = arxiv::and_hint("funding rate", &[], None);
+
+        // Both text and --json modes retry once, warn, skip logging, and exit 1.
+        for json in [false, true] {
+            let (base, server) = http::serve(vec![limited(), empty(), empty()]);
+            let http = Http::new().with_max_wait(std::time::Duration::from_secs(30));
+            let endpoint = format!("{base}/api/query");
+            let got = search(
+                &Client::at(&http, &endpoint),
+                &config,
+                ("funding rate", &query, hint.as_deref()),
+                Sort::Submitted,
+                20,
+                serde_json::json!({"arxiv_query": &query}),
+                Output {
+                    log: true,
+                    json,
+                    with_abstract: false,
+                },
+            );
+            assert_eq!(server.join().unwrap().len(), 3);
+            assert_eq!(got, Ok(false));
+            assert_eq!(exit_code(got), ExitCode::from(1));
+        }
+
+        // Suspect false-zero runs are not written to the search log.
+        assert!(!config.search_log.exists());
+
+        // Stderr lines replace the AND-hint with the rate-limit warning.
+        let lines = result_lines(&query, 0, 0, hint.as_deref(), true);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(
+            lines[0],
+            "papers: 0 results for all:funding AND all:rate (showing 0)"
+        );
+        assert!(
+            lines[1].contains("arXiv rate-limited this run; 0 results may be false, re-run later"),
+            "{}",
+            lines[1]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
