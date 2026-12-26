@@ -9,12 +9,12 @@
 //! adding to a rate limit instead of each retrying into it.
 
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::thread::sleep;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ureq::http::Uri;
 
@@ -24,6 +24,8 @@ const ARXIV_INTERVAL_MS: u128 = 3_000;
 /// concurrency 1, OpenAlex 10/s without a key; one per second stays well inside both.
 const DEFAULT_INTERVAL_MS: u128 = 1_000;
 pub const ATTEMPTS: u32 = 5;
+/// Default wall-time wait bound for `papers search` (well under agents' 120s shell limit).
+pub const DEFAULT_SEARCH_MAX_WAIT_S: u64 = 90;
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// Upper bound on a server-requested `Retry-After` wait.
 const MAX_RETRY_AFTER_S: u64 = 300;
@@ -47,9 +49,38 @@ pub const USER_AGENT: &str = concat!("papers/", env!("CARGO_PKG_VERSION"));
 /// How long a cached API response is reused.
 const CACHE_MAX_AGE_S: u64 = 7 * 24 * 3600;
 
+/// Shared wall-time wait budget across every request, retry, cooldown, and
+/// throttle wait made through one [`Http`] client.
+struct WaitBudget {
+    limit: Duration,
+    started: OnceLock<Instant>,
+}
+
+impl WaitBudget {
+    fn new(limit: Duration) -> Self {
+        WaitBudget {
+            limit,
+            started: OnceLock::new(),
+        }
+    }
+
+    fn deadline(&self) -> Instant {
+        *self.started.get_or_init(Instant::now) + self.limit
+    }
+
+    fn remaining(&self) -> Duration {
+        self.deadline().saturating_duration_since(Instant::now())
+    }
+
+    fn limit_secs(&self) -> u64 {
+        self.limit.as_secs()
+    }
+}
+
 pub struct Http {
     agent: ureq::Agent,
     cache: Option<Cache>,
+    budget: Option<WaitBudget>,
 }
 
 /// Cached API responses: one JSON file per URL under `<dir>/<host>/`, named by
@@ -129,6 +160,7 @@ enum Attempt {
     RateLimited {
         reason: String,
         after: Option<u64>,
+        cooldown: Cooldown,
     },
     /// The host's cooldown has not ended; no request was sent.
     Cooling(Cooldown),
@@ -146,12 +178,20 @@ impl Http {
         Http {
             agent: config.into(),
             cache: None,
+            budget: None,
         }
     }
 
     /// Caches API responses under `cache.dir`.
     pub fn with_cache(mut self, cache: Cache) -> Self {
         self.cache = Some(cache);
+        self
+    }
+
+    /// Bounds total wall-clock time spent waiting on retries, 429 cooldowns,
+    /// cross-process throttles, and slow requests across all calls on this client.
+    pub fn with_max_wait(mut self, max_wait: Duration) -> Self {
+        self.budget = Some(WaitBudget::new(max_wait));
         self
     }
 
@@ -193,51 +233,73 @@ impl Http {
         let host = host(url)?;
         let site = authority(url)?;
         let cooldown = cooldown_dir()?.join(cooldown_file_name(&site));
+        let (throttle_dir, throttle_host) = if cfg!(test) && host == "127.0.0.1" {
+            (cooldown_dir()?, site.as_str())
+        } else {
+            (lock_dir()?, host.as_str())
+        };
+        let throttle_budget = self.budget.as_ref().map(|b| (b, site.as_str(), url));
         for attempt in 1..=req.attempts {
-            let outcome = throttled(&host, || {
-                let now = now_ms();
-                let current = read_cooldown(&cooldown);
-                if current.until_ms > now {
-                    return Attempt::Cooling(current);
-                }
-                let outcome = self.attempt(url, &host, req);
-                match &outcome {
-                    Attempt::RateLimited { after, .. } => {
-                        write_cooldown(&cooldown, &current.strike(*after, now));
+            if let Some(b) = &self.budget
+                && !b.limit.is_zero()
+                && b.remaining().is_zero()
+            {
+                return Err(format!(
+                    "wait limit of {}s (--max-wait) reached before {url}; re-run later",
+                    b.limit_secs()
+                ));
+            }
+            let outcome = throttle_in(
+                throttle_dir,
+                throttle_host,
+                interval_ms(&host),
+                throttle_budget,
+                || {
+                    let now = now_ms();
+                    let current = read_cooldown(&cooldown);
+                    if current.until_ms > now {
+                        return Attempt::Cooling(current);
                     }
-                    Attempt::Done(_) | Attempt::Redirect(_) if current.strikes > 0 => {
-                        let _ = std::fs::remove_file(&cooldown);
+                    let mut outcome = self.attempt(url, &host, req);
+                    match &mut outcome {
+                        Attempt::RateLimited {
+                            after,
+                            cooldown: next,
+                            ..
+                        } => {
+                            *next = current.strike(*after, now);
+                            write_cooldown(&cooldown, next);
+                        }
+                        Attempt::Done(_) | Attempt::Redirect(_) if current.strikes > 0 => {
+                            let _ = std::fs::remove_file(&cooldown);
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                }
-                outcome
-            })?;
+                    outcome
+                },
+            )?;
             let (reason, after) = match outcome {
                 Attempt::Done(reply) => return Ok(Ok(reply)),
                 Attempt::Redirect(location) => return Ok(Err(location)),
                 Attempt::Fail(message) => return Err(message),
                 Attempt::Retry { reason, after } => (reason, after),
-                Attempt::RateLimited { reason, .. } => {
+                Attempt::RateLimited {
+                    reason, cooldown, ..
+                } => {
                     if attempt == req.attempts {
                         return Err(format!(
                             "{reason} from {url} (gave up after {} attempts)",
                             req.attempts
                         ));
                     }
-                    // The next attempt waits out the cooldown this 429 started.
+                    self.wait_cooldown(&cooldown, &site, url)?;
                     continue;
                 }
                 Attempt::Cooling(current) => {
-                    let wait_ms = current.until_ms.saturating_sub(now_ms());
-                    if wait_ms > u128::from(COOLDOWN_WAIT_S) * 1000 || attempt == req.attempts {
+                    if attempt == req.attempts {
                         return Err(current.refusal(&site, url));
                     }
-                    let notice = format!(
-                        "papers: {site} is rate-limiting (HTTP 429); waiting {}s before {url}",
-                        wait_ms.div_ceil(1000)
-                    );
-                    eprintln!("{}", redact(&notice, url));
-                    sleep(Duration::from_millis(wait_ms as u64));
+                    self.wait_cooldown(&current, &site, url)?;
                     continue;
                 }
             };
@@ -252,6 +314,16 @@ impl Http {
             let wait = after
                 .map(|s| s.min(MAX_RETRY_AFTER_S))
                 .unwrap_or_else(|| (5u64 << (attempt - 1)).min(60));
+            if let Some(b) = &self.budget {
+                let rem = b.remaining();
+                if Duration::from_secs(wait) > rem || rem.is_zero() {
+                    return Err(format!(
+                        "{reason} from {url}: waiting {wait}s to retry would exceed the {}s \
+                         wait limit (--max-wait); re-run later",
+                        b.limit_secs()
+                    ));
+                }
+            }
             let notice = format!(
                 "papers: {reason} from {url}; retry {attempt}/{} in {wait}s",
                 req.attempts - 1
@@ -262,8 +334,47 @@ impl Http {
         unreachable!("the last attempt returns")
     }
 
+    /// Waits out a host cooldown when it fits inside both [`COOLDOWN_WAIT_S`]
+    /// and this client's optional wait budget; otherwise fails immediately.
+    fn wait_cooldown(&self, current: &Cooldown, site: &str, url: &str) -> Result<(), String> {
+        let wait_ms = current.until_ms.saturating_sub(now_ms());
+        if wait_ms > u128::from(COOLDOWN_WAIT_S) * 1000 {
+            return Err(current.refusal(site, url));
+        }
+        if let Some(b) = &self.budget {
+            let rem = b.remaining();
+            if Duration::from_millis(wait_ms as u64) > rem || rem.is_zero() {
+                return Err(current.budget_refusal(site, url, wait_ms, b.limit));
+            }
+        }
+        if wait_ms > 0 {
+            let notice = format!(
+                "papers: {site} is rate-limiting (HTTP 429); waiting {}s before {url}",
+                wait_ms.div_ceil(1000)
+            );
+            eprintln!("{}", redact(&notice, url));
+            sleep(Duration::from_millis(wait_ms as u64));
+        }
+        Ok(())
+    }
+
     fn attempt(&self, url: &str, host: &str, req: &Get) -> Attempt {
         let mut request = self.agent.get(url);
+        if let Some(b) = &self.budget
+            && !b.limit.is_zero()
+        {
+            let rem = b.remaining();
+            if rem.is_zero() {
+                return Attempt::Fail(format!(
+                    "wait limit of {}s (--max-wait) reached before {url}; re-run later",
+                    b.limit_secs()
+                ));
+            }
+            request = request
+                .config()
+                .timeout_global(Some(rem.min(TIMEOUT)))
+                .build();
+        }
         if sends_headers(req, url, host) {
             for (name, value) in req.headers {
                 request = request.header(*name, value);
@@ -300,6 +411,7 @@ impl Http {
             return Attempt::RateLimited {
                 reason: format!("HTTP {status}"),
                 after: header("retry-after").and_then(|v| v.trim().parse().ok()),
+                cooldown: Cooldown::default(),
             };
         }
         if status >= 500 {
@@ -506,6 +618,25 @@ impl Cooldown {
             self.strikes
         )
     }
+    /// The error when waiting out a cooldown would exceed `--max-wait`.
+    fn budget_refusal(&self, site: &str, url: &str, wait_ms: u128, limit: Duration) -> String {
+        let wait_s = wait_ms.div_ceil(1000);
+        let limit_s = limit.as_secs();
+        if wait_s > 0 {
+            format!(
+                "{site} is rate-limiting papers (HTTP 429, {} in a row): waiting {wait_s}s \
+                 would exceed the {limit_s}s wait limit (--max-wait); rate-limited, re-run later \
+                 (not sent: {url})",
+                self.strikes
+            )
+        } else {
+            format!(
+                "{site} is rate-limiting papers (HTTP 429, {} in a row): retry stopped by the \
+                 {limit_s}s wait limit (--max-wait); rate-limited, re-run later (not sent: {url})",
+                self.strikes
+            )
+        }
+    }
 }
 
 fn cooldown_file_name(site: &str) -> String {
@@ -676,14 +807,15 @@ fn lock_file_name(host: &str) -> String {
 /// Runs `request` holding an exclusive lock on the host's lock file, at least
 /// the host's interval after the previous request (from any process) completed.
 pub fn throttled<T>(host: &str, request: impl FnOnce() -> T) -> Result<T, String> {
-    throttle_in(lock_dir()?, host, interval_ms(host), request)
+    throttle_in(lock_dir()?, host, interval_ms(host), None, request)
 }
 
-/// `throttled` with an explicit lock folder and interval.
+/// `throttled` with an explicit lock folder, interval, and optional wait budget.
 fn throttle_in<T>(
     dir: &Path,
     host: &str,
     min: u128,
+    budget: Option<(&WaitBudget, &str, &str)>,
     request: impl FnOnce() -> T,
 ) -> Result<T, String> {
     let path = dir.join(lock_file_name(host));
@@ -695,14 +827,46 @@ fn throttle_in<T>(
         .truncate(false)
         .open(&path)
         .map_err(context)?;
-    file.lock().map_err(context)?;
+    match budget {
+        None => file.lock().map_err(context)?,
+        Some((b, site, url)) => loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) => {
+                    let rem = b.remaining();
+                    if rem.is_zero() {
+                        return Err(format!(
+                            "{site} is busy or rate-limiting papers: waiting to send {url} \
+                             would exceed the {}s wait limit (--max-wait); rate-limited, \
+                             re-run later",
+                            b.limit_secs()
+                        ));
+                    }
+                    sleep(rem.min(Duration::from_millis(50)));
+                }
+                Err(TryLockError::Error(e)) => return Err(context(e)),
+            }
+        },
+    }
     let mut last = String::new();
     file.read_to_string(&mut last).map_err(context)?;
     if let Ok(last) = last.trim().parse::<u128>() {
         let elapsed = now_ms().saturating_sub(last);
         if elapsed < min {
             // Also bounds the wait if the clock moved backwards.
-            sleep(Duration::from_millis((min - elapsed) as u64));
+            let wait = Duration::from_millis((min - elapsed) as u64);
+            if let Some((b, site, url)) = budget
+                && wait > b.remaining()
+            {
+                let _ = file.unlock();
+                return Err(format!(
+                    "{site} is busy or rate-limiting papers: waiting {}s to send {url} \
+                     would exceed the {}s wait limit (--max-wait); rate-limited, re-run later",
+                    wait.as_millis().div_ceil(1000),
+                    b.limit_secs()
+                ));
+            }
+            sleep(wait);
         }
     }
     let out = request();
@@ -1005,7 +1169,9 @@ mod tests {
         const MIN_MS: u128 = 300;
         let starts: Vec<u128> = std::thread::scope(|s| {
             let runs: Vec<_> = (0..2)
-                .map(|_| s.spawn(|| throttle_in(&dir, "example.org", MIN_MS, now_ms).unwrap()))
+                .map(|_| {
+                    s.spawn(|| throttle_in(&dir, "example.org", MIN_MS, None, now_ms).unwrap())
+                })
                 .collect();
             runs.into_iter().map(|r| r.join().unwrap()).collect()
         });
@@ -1238,5 +1404,205 @@ mod tests {
     fn encodes_components() {
         assert_eq!(encode("a b/c:d", b"/:"), "a%20b/c:d");
         assert_eq!(encode("10.1/x(1)", b"/"), "10.1/x%281%29");
+    }
+
+    #[test]
+    fn max_wait_stops_repeated_429s_with_rate_limit_message() {
+        let limited = || response("429 Too Many Requests", &["Retry-After: 1"], "");
+        // First 429 sleeps 1s; second 429 doubles cooldown to 60s, which exceeds
+        // the remaining 2s budget and stops immediately without sending a third.
+        let (base, server) = serve(vec![limited(), limited()]);
+        let site = base.trim_start_matches("http://").to_owned();
+        let cooldown = cooldown_dir().unwrap().join(cooldown_file_name(&site));
+        let start = Instant::now();
+        let err = Http::new()
+            .with_max_wait(Duration::from_secs(2))
+            .get(&Get {
+                cache: false,
+                ..Get::api(&format!("{base}/search"), &[200])
+            })
+            .err()
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(900), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+        assert!(is_rate_limited(&err), "{err}");
+        assert!(err.contains("rate-limited, re-run later"), "{err}");
+        assert!(err.contains("--max-wait"), "{err}");
+        assert_eq!(server.join().unwrap().len(), 2);
+        let _ = std::fs::remove_file(&cooldown);
+    }
+
+    #[test]
+    fn max_wait_stops_repeated_5xx_retries() {
+        let (base, server) = serve(vec![response(
+            "503 Service Unavailable",
+            &["Retry-After: 10"],
+            "",
+        )]);
+        let start = Instant::now();
+        let err = Http::new()
+            .with_max_wait(Duration::from_secs(2))
+            .get(&Get {
+                cache: false,
+                ..Get::api(&format!("{base}/search"), &[200])
+            })
+            .err()
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(err.contains("HTTP 503"), "{err}");
+        assert!(err.contains("--max-wait"), "{err}");
+        assert!(err.contains("re-run later"), "{err}");
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn max_wait_is_shared_across_multiple_requests_on_one_client() {
+        // First request waits out a 1s 429 cooldown and succeeds, consuming ~1s
+        // of the 2s budget; a follow-up request on the same Http client (such
+        // as page 2 or a post-429 arXiv search retry) cannot wait another 2s.
+        let (base1, server1) = serve(vec![
+            response("429 Too Many Requests", &["Retry-After: 1"], ""),
+            response("200 OK", &[], "page1"),
+        ]);
+        let (base2, server2) = serve(vec![response(
+            "429 Too Many Requests",
+            &["Retry-After: 2"],
+            "",
+        )]);
+        let site1 = base1.trim_start_matches("http://").to_owned();
+        let site2 = base2.trim_start_matches("http://").to_owned();
+        let http = Http::new().with_max_wait(Duration::from_secs(2));
+        let start = Instant::now();
+        let first = http
+            .get(&Get {
+                cache: false,
+                ..Get::api(&format!("{base1}/p1"), &[200])
+            })
+            .unwrap();
+        assert_eq!(first.text(), "page1");
+        let err = http
+            .get(&Get {
+                cache: false,
+                ..Get::api(&format!("{base2}/p2"), &[200])
+            })
+            .err()
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+        assert!(is_rate_limited(&err), "{err}");
+        assert!(err.contains("--max-wait"), "{err}");
+        assert_eq!(server1.join().unwrap().len(), 2);
+        assert_eq!(server2.join().unwrap().len(), 1);
+        let _ = std::fs::remove_file(cooldown_dir().unwrap().join(cooldown_file_name(&site1)));
+        let _ = std::fs::remove_file(cooldown_dir().unwrap().join(cooldown_file_name(&site2)));
+    }
+
+    #[test]
+    fn max_wait_zero_allows_first_attempt_and_skips_retries() {
+        let (ok_base, ok_server) = serve(vec![response("200 OK", &[], "ok")]);
+        let reply = Http::new()
+            .with_max_wait(Duration::ZERO)
+            .get(&Get {
+                cache: false,
+                ..Get::api(&format!("{ok_base}/ok"), &[200])
+            })
+            .unwrap();
+        assert_eq!(reply.text(), "ok");
+        assert_eq!(ok_server.join().unwrap().len(), 1);
+
+        let (rl_base, rl_server) = serve(vec![response(
+            "429 Too Many Requests",
+            &["Retry-After: 0"],
+            "",
+        )]);
+        let site = rl_base.trim_start_matches("http://").to_owned();
+        let err = Http::new()
+            .with_max_wait(Duration::ZERO)
+            .get(&Get {
+                cache: false,
+                ..Get::api(&format!("{rl_base}/rl"), &[200])
+            })
+            .err()
+            .unwrap();
+        assert!(is_rate_limited(&err), "{err}");
+        assert!(err.contains("rate-limited, re-run later"), "{err}");
+        assert_eq!(rl_server.join().unwrap().len(), 1);
+        let _ = std::fs::remove_file(cooldown_dir().unwrap().join(cooldown_file_name(&site)));
+    }
+
+    #[test]
+    fn max_wait_bounds_throttle_lock_and_spacing_waits() {
+        let dir =
+            std::env::temp_dir().join(format!("papers-throttle-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Spacing wait longer than budget fails immediately.
+        throttle_in(&dir, "slow.example", 0, None, || ()).unwrap();
+        let budget = WaitBudget::new(Duration::from_millis(100));
+        let start = Instant::now();
+        let err = throttle_in(
+            &dir,
+            "slow.example",
+            5_000,
+            Some((&budget, "slow.example", "https://slow.example/q")),
+            || (),
+        )
+        .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(err.contains("--max-wait"), "{err}");
+        assert!(err.contains("rate-limited, re-run later"), "{err}");
+
+        // Contended lock held by another handle times out within budget.
+        let lock_path = dir.join(lock_file_name("busy.example"));
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        holder.lock().unwrap();
+        let budget = WaitBudget::new(Duration::from_millis(150));
+        let start = Instant::now();
+        let err = throttle_in(
+            &dir,
+            "busy.example",
+            0,
+            Some((&budget, "busy.example", "https://busy.example/q")),
+            || (),
+        )
+        .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(err.contains("--max-wait"), "{err}");
+        holder.unlock().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn max_wait_bounds_slow_server_response() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            // Hold the connection open without answering until the client gives up.
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let start = Instant::now();
+        let err = Http::new()
+            .with_max_wait(Duration::from_secs(1))
+            .get(&Get {
+                cache: false,
+                ..Get::api(&format!("http://{addr}/hang"), &[200])
+            })
+            .err()
+            .unwrap();
+        let elapsed = start.elapsed();
+        let _ = done_tx.send(());
+        server.join().unwrap();
+        assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+        assert!(err.contains("--max-wait"), "{err}");
     }
 }
