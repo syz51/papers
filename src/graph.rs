@@ -12,7 +12,7 @@ use crate::sources::{self, Hit, Page};
 
 /// OpenAlex accepts at most 100 values in one OR filter.
 const OR_LIMIT: usize = 100;
-const S2_PAPER: &str = "https://api.semanticscholar.org/graph/v1/paper";
+pub(crate) const S2_PAPER: &str = "https://api.semanticscholar.org/graph/v1/paper";
 const S2_HOST: &str = "api.semanticscholar.org";
 const S2_GRAPH_FIELDS: &str = "title,year,authors,venue,externalIds,url";
 const S2_CITED_BY_FIELDS: &str =
@@ -76,6 +76,16 @@ pub enum GraphSource {
     S2,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum RefsSource {
+    /// OpenAlex, then Semantic Scholar, then the registered paper's local text.
+    Auto,
+    Openalex,
+    S2,
+    /// Local text's structure sidecar only (no network request).
+    Local,
+}
+
 /// A work named on the command line.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Work {
@@ -86,13 +96,8 @@ pub enum Work {
 
 impl Work {
     pub fn parse(input: &str) -> Result<Work, String> {
-        let short = openalex::short_id(input.trim());
-        let is_w = short.len() > 1
-            && short.starts_with(['W', 'w'])
-            && short[1..].bytes().all(|b| b.is_ascii_digit())
-            && (short.len() == input.trim().len() || input.contains("openalex.org/"));
-        if is_w {
-            return Ok(Work::OpenAlex(format!("W{}", &short[1..])));
+        if let Some(id) = openalex::parse_id(input) {
+            return Ok(Work::OpenAlex(id));
         }
         Ref::parse(input)
             .map(Work::Ref)
@@ -117,6 +122,28 @@ pub struct Links {
     pub page: Page,
 }
 
+/// Outcome of an `Auto` API lookup when neither OpenAlex nor Semantic Scholar
+/// had references for the work (as opposed to an HTTP or parse error).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoApiLinks {
+    pub reason: String,
+    /// OpenAlex work id discovered during lookup, if any (`W123`).
+    pub openalex: Option<String>,
+    /// DOI discovered from OpenAlex during lookup, if any.
+    pub doi: Option<String>,
+    /// Set when the last API answered 200 with an empty list, rather than 404
+    /// or missing S2 id, so callers without a local fallback can still report
+    /// the 0-results response cleanly.
+    pub empty_reply: Option<(&'static str, String)>,
+}
+
+/// Result of [`links_checked`]: either API hits or an API-empty outcome that
+/// may fall back to a local text.
+pub enum LinksResult {
+    Found(Links),
+    Empty(NoApiLinks),
+}
+
 pub fn links(
     http: &Http,
     work: &Work,
@@ -136,7 +163,45 @@ fn links_with(
     source: GraphSource,
     max: usize,
 ) -> Result<Links, String> {
+    match links_checked_with(
+        http,
+        openalex_endpoint,
+        s2_paper,
+        work,
+        direction,
+        source,
+        max,
+    )? {
+        LinksResult::Found(links) => Ok(links),
+        LinksResult::Empty(no) => match no.empty_reply {
+            Some((src, id)) => Ok(Links {
+                source: src,
+                work: id,
+                page: (None, Vec::new()),
+            }),
+            None => Err(no.reason),
+        },
+    }
+}
+
+pub(crate) fn links_checked_with(
+    http: &Http,
+    openalex_endpoint: Option<&str>,
+    s2_paper: &str,
+    work: &Work,
+    direction: Direction,
+    source: GraphSource,
+    max: usize,
+) -> Result<LinksResult, String> {
     let mut s2_id = work.s2_id();
+    let mut oa_id = match work {
+        Work::OpenAlex(id) => Some(id.clone()),
+        Work::Ref(_) => None,
+    };
+    let mut oa_doi = match work {
+        Work::Ref(Ref::Doi(doi)) => Some(doi.as_str().to_owned()),
+        _ => None,
+    };
     if source != GraphSource::S2 {
         #[cfg(test)]
         let client = match openalex_endpoint {
@@ -159,8 +224,12 @@ fn links_with(
         };
         match found {
             Some(w) => {
-                if s2_id.is_none() {
-                    s2_id = w.doi.as_ref().map(|d| format!("DOI:{d}"));
+                oa_id = Some(w.id.clone());
+                if let Some(d) = &w.doi {
+                    oa_doi = Some(d.as_str().to_owned());
+                    if s2_id.is_none() {
+                        s2_id = Some(format!("DOI:{d}"));
+                    }
                 }
                 let page = openalex_links(&client, &w, direction, max)?;
                 // When `--since` filtered a work that OpenAlex already knows has
@@ -169,11 +238,11 @@ fn links_with(
                 let filtered_empty = matches!(direction, Direction::CitedBy(opts) if opts.since.is_some())
                     && (w.cited_by_count.is_some_and(|n| n > 0) || s2_id.is_none());
                 if !page.1.is_empty() || source == GraphSource::Openalex || filtered_empty {
-                    return Ok(Links {
+                    return Ok(LinksResult::Found(Links {
                         source: "openalex",
                         work: w.id,
                         page,
-                    });
+                    }));
                 }
                 eprintln!(
                     "papers: OpenAlex lists no {} for {}; trying Semantic Scholar",
@@ -189,13 +258,43 @@ fn links_with(
             }
         }
     }
-    let id = s2_id.ok_or("Semantic Scholar needs a DOI or arXiv id for this work")?;
-    let page = s2_links_at(http, s2_paper, &id, direction, max)?;
-    Ok(Links {
+    let Some(id) = s2_id else {
+        let reason = "Semantic Scholar needs a DOI or arXiv id for this work".to_owned();
+        return match source {
+            GraphSource::Auto => Ok(LinksResult::Empty(NoApiLinks {
+                reason,
+                openalex: oa_id,
+                doi: oa_doi,
+                empty_reply: None,
+            })),
+            _ => Err(reason),
+        };
+    };
+    let Some(page) = s2_links_at(http, s2_paper, &id, direction, max)? else {
+        let reason = format!("Semantic Scholar has no paper {id}");
+        return match source {
+            GraphSource::Auto => Ok(LinksResult::Empty(NoApiLinks {
+                reason,
+                openalex: oa_id,
+                doi: oa_doi,
+                empty_reply: None,
+            })),
+            _ => Err(reason),
+        };
+    };
+    if page.1.is_empty() && source == GraphSource::Auto && matches!(direction, Direction::Refs) {
+        return Ok(LinksResult::Empty(NoApiLinks {
+            reason: format!("Semantic Scholar lists no references for {id}"),
+            openalex: oa_id,
+            doi: oa_doi,
+            empty_reply: Some(("s2", id)),
+        }));
+    }
+    Ok(LinksResult::Found(Links {
         source: "s2",
         work: id,
         page,
-    })
+    }))
 }
 
 fn what(direction: Direction) -> &'static str {
@@ -338,7 +437,7 @@ fn s2_links_at(
     id: &str,
     direction: Direction,
     max: usize,
-) -> Result<Page, String> {
+) -> Result<Option<Page>, String> {
     let (endpoint, fields, opts) = match direction {
         Direction::Refs => ("references", S2_GRAPH_FIELDS, None),
         Direction::CitedBy(opts) => ("citations", S2_CITED_BY_FIELDS, Some(opts)),
@@ -367,7 +466,7 @@ fn s2_links_at(
             ..Get::api(&url, &[200, 404])
         })?;
         if reply.status == 404 {
-            return Err(format!("Semantic Scholar has no paper {id}"));
+            return Ok(None);
         }
         let (got, next) = parse_s2_entries(&reply.text())?;
         if let Some(since) = opts.and_then(|o| o.since) {
@@ -388,7 +487,7 @@ fn s2_links_at(
         sort_s2_entries(&mut entries, sort);
     }
     entries.truncate(max);
-    Ok((None, entries.into_iter().map(|e| e.hit).collect()))
+    Ok(Some((None, entries.into_iter().map(|e| e.hit).collect())))
 }
 
 #[cfg(test)]
@@ -434,6 +533,10 @@ mod tests {
     #[test]
     fn parses_work_arguments() {
         assert_eq!(Work::parse("W123").unwrap(), Work::OpenAlex("W123".into()));
+        assert_eq!(
+            Work::parse("openalex:W42").unwrap(),
+            Work::OpenAlex("W42".into())
+        );
         assert_eq!(
             Work::parse("https://openalex.org/W42").unwrap(),
             Work::OpenAlex("W42".into())
