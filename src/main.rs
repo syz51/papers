@@ -78,6 +78,13 @@ struct Cli {
     /// (default: [papers] notes, else research/papers).
     #[arg(long, global = true, value_name = "DIR")]
     papers: Option<PathBuf>,
+    /// HTTP response cache directory (overrides PAPERS_CACHE_DIR and [papers] cache_dir).
+    #[arg(long, global = true, value_name = "DIR")]
+    cache_dir: Option<PathBuf>,
+    /// Maximum seconds to wait on rate limits, retries, and slow requests
+    /// (default: 90 for `search`, unlimited for other commands).
+    #[arg(long, global = true, value_name = "SECONDS")]
+    max_wait: Option<u64>,
     /// Ignore cached API responses and fetch them again ([papers] cache_dir);
     /// `fetch` also looks up a paper that the registry already holds.
     #[arg(long, global = true)]
@@ -1132,10 +1139,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let http = Http::new().with_cache(http::Cache {
+    let mut http = Http::new().with_cache(http::Cache {
         dir: config.cache_dir.join("http"),
         refresh: cli.refresh,
     });
+    if let Some(secs) = effective_max_wait(&cli) {
+        http = http.with_max_wait(std::time::Duration::from_secs(secs));
+    }
     let result = match cli.command {
         Command::Fetch {
             refs,
@@ -1839,11 +1849,35 @@ fn registry(
     }
 }
 
+fn effective_max_wait(cli: &Cli) -> Option<u64> {
+    cli.max_wait.or(match cli.command {
+        Command::Search { .. } => Some(http::DEFAULT_SEARCH_MAX_WAIT_S),
+        _ => None,
+    })
+}
+
 fn load_config(cli: &Cli) -> Result<config::Config, String> {
     let cwd = std::env::current_dir().map_err(|e| format!("current directory: {e}"))?;
-    let mut config = config::Config::load(cli.config.as_deref(), &cwd)?;
+    let env_cache_dir = std::env::var_os(config::CACHE_DIR_VAR);
+    load_config_in(cli, &cwd, env_cache_dir.as_deref())
+}
+
+fn load_config_in(
+    cli: &Cli,
+    cwd: &Path,
+    env_cache_dir: Option<&std::ffi::OsStr>,
+) -> Result<config::Config, String> {
+    let mut config = config::Config::load(cli.config.as_deref(), cwd)?;
     if let Some(notes) = &cli.papers {
         config.set_notes(cwd.join(notes));
+    }
+    if let Some(cache_dir) = &cli.cache_dir {
+        if cache_dir.as_os_str().is_empty() {
+            return Err("--cache-dir must not be empty".to_owned());
+        }
+        config.set_cache_dir(cache_dir, cwd);
+    } else if let Some(cache_dir) = env_cache_dir.filter(|v| !v.is_empty()) {
+        config.set_cache_dir(Path::new(cache_dir), cwd);
     }
     Ok(config)
 }
@@ -8306,5 +8340,145 @@ mod tests {
             assert!(!help.contains(" -n"), "{help}");
             assert!(!help.contains("alias"), "{help}");
         }
+    }
+
+    #[test]
+    fn search_repeated_429s_stay_within_max_wait_and_exit_nonzero() {
+        let cli_default = Cli::try_parse_from(["papers", "search", "widgets"]).unwrap();
+        assert_eq!(
+            effective_max_wait(&cli_default),
+            Some(http::DEFAULT_SEARCH_MAX_WAIT_S)
+        );
+        const { assert!(http::DEFAULT_SEARCH_MAX_WAIT_S < 120) };
+        let cli_override =
+            Cli::try_parse_from(["papers", "search", "widgets", "--max-wait", "15"]).unwrap();
+        assert_eq!(effective_max_wait(&cli_override), Some(15));
+        let cli_verify = Cli::try_parse_from(["papers", "verify"]).unwrap();
+        assert_eq!(effective_max_wait(&cli_verify), None);
+        let cli_verify_override =
+            Cli::try_parse_from(["papers", "--max-wait", "30", "verify"]).unwrap();
+        assert_eq!(effective_max_wait(&cli_verify_override), Some(30));
+
+        let (dir, config) = registered_project("search-429-bound");
+        let limited = || http::response("429 Too Many Requests", &["Retry-After: 1"], "");
+        let (base, server) = http::serve(vec![limited(), limited()]);
+        let endpoint = format!("{base}/api/query");
+        let http = Http::new().with_max_wait(std::time::Duration::from_secs(2));
+        let start = std::time::Instant::now();
+        let err = search(
+            &Client::at(&http, &endpoint),
+            &config,
+            ("widgets", "all:widgets", None),
+            Sort::Submitted,
+            10,
+            serde_json::json!({"arxiv_query": "all:widgets"}),
+            Output {
+                log: false,
+                ..QUIET
+            },
+        )
+        .unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(4), "{elapsed:?}");
+        assert!(http::is_rate_limited(&err), "{err}");
+        assert!(err.contains("rate-limited, re-run later"), "{err}");
+        assert!(err.contains("--max-wait"), "{err}");
+        assert_eq!(exit_code(Err(err)), ExitCode::from(2));
+        assert_eq!(server.join().unwrap().len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cache_dir_override_and_no_log_write_nothing_under_project_root() {
+        let dir =
+            std::env::temp_dir().join(format!("papers-readonly-search-{}", std::process::id()));
+        let ext_cache =
+            std::env::temp_dir().join(format!("papers-readonly-ext-cache-{}", std::process::id()));
+        let flag_cache =
+            std::env::temp_dir().join(format!("papers-readonly-flag-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&ext_cache);
+        let _ = std::fs::remove_dir_all(&flag_cache);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("research.toml"),
+            "[papers]\ncache_dir = \".research/papers/cache\"\n",
+        )
+        .unwrap();
+
+        let cli_plain = Cli::try_parse_from(["papers", "search", "--no-log", "widgets"]).unwrap();
+        let cfg_env = load_config_in(&cli_plain, &dir, Some(ext_cache.as_os_str())).unwrap();
+        assert_eq!(cfg_env.cache_dir, ext_cache);
+
+        let cli_flag = Cli::try_parse_from([
+            "papers",
+            "search",
+            "--no-log",
+            "--cache-dir",
+            flag_cache.to_str().unwrap(),
+            "widgets",
+        ])
+        .unwrap();
+        let cfg_flag = load_config_in(&cli_flag, &dir, Some(ext_cache.as_os_str())).unwrap();
+        assert_eq!(cfg_flag.cache_dir, flag_cache);
+
+        assert!(Cli::try_parse_from(["papers", "--cache-dir", "", "search", "widgets"]).is_err());
+        let cfg_empty_env =
+            load_config_in(&cli_plain, &dir, Some(std::ffi::OsStr::new(""))).unwrap();
+        assert_eq!(cfg_empty_env.cache_dir, dir.join(".research/papers/cache"));
+
+        // Search with --no-log writes nothing under the project root.
+        let (base, server) = http::serve(vec![arxiv_feed()]);
+        let endpoint = format!("{base}/api/query");
+        let http = Http::new().with_cache(http::Cache {
+            dir: cfg_flag.cache_dir.join("http"),
+            refresh: false,
+        });
+        assert_eq!(
+            search(
+                &Client::at(&http, &endpoint),
+                &cfg_flag,
+                ("widgets", "all:widgets", None),
+                Sort::Submitted,
+                3,
+                serde_json::json!({"arxiv_query": "all:widgets"}),
+                Output {
+                    log: false,
+                    ..QUIET
+                },
+            ),
+            Ok(true)
+        );
+        server.join().unwrap();
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["research.toml"]);
+
+        // A caching lookup (fetch --no-log) writes its cache only to the override dir.
+        let (fetch_base, fetch_server) = http::serve(vec![arxiv_feed()]);
+        let fetch_endpoint = format!("{fetch_base}/api/query");
+        assert_eq!(
+            fetch(
+                &Client::at(&http, &fetch_endpoint),
+                &http,
+                &cfg_flag,
+                &["2601.99901".to_owned()],
+                Output {
+                    log: false,
+                    ..QUIET
+                },
+                false,
+            ),
+            Ok(true)
+        );
+        fetch_server.join().unwrap();
+        assert!(flag_cache.join("http").is_dir());
+        assert!(!dir.join(".research").exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&ext_cache);
+        let _ = std::fs::remove_dir_all(&flag_cache);
     }
 }
