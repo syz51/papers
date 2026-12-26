@@ -74,9 +74,11 @@ Run `papers <command> --help` for all flags. Global options: `--config <PATH>`, 
 | `stub` | Print or `--write` a paper note from the project template | `papers stub 2601.00001 --write` |
 | `registry build` | Parse a Markdown catalogue or paper notes into `references.jsonl`, preserving tool state | `papers registry build` |
 | `registry check` | Check duplicates, ids, dates, parse issues, and stale derivatives (`rf.finding/1`) | `papers registry check --format jsonl` |
+| `registry merge` | Three-way by-key merge of `rf.reference/1` registries for Git (`%O %A %B`) | `papers registry merge %O %A %B` |
 | `registry attach` | Record a local text file in an entry's `texts` with its SHA-256 and manifest | `papers registry attach --key 12 --text sources/text/12.txt` |
 | `registry record-pdfs` | Backfill `pdf_sha256` from saved PDFs without network requests | `papers registry record-pdfs --dry-run` |
 | `registry abstracts` | Fill missing `abstract` fields from arXiv and OpenAlex by id | `papers registry abstracts --dry-run` |
+| `setup` | Configure `.gitattributes` and Git merge driver rules for the registry and search log | `papers setup` |
 | `verify` | Compare registry entries (or notes) against arXiv, Crossref, and OpenAlex | `papers verify --keys 12,40 --format jsonl` |
 | `read` | Download an open-access PDF and extract text (`plain`, `layout`, or `docling`) | `papers read --key 12 --record --extraction layout` |
 | `structure` | Write `rf.paper-structure/1` sidecars (pages, sections, references, citation edges, tables) | `papers structure --all` |
@@ -86,12 +88,33 @@ Run `papers <command> --help` for all flags. Global options: `--config <PATH>`, 
 | `cite` | Number Markdown citations by first appearance and print the reference list | `papers cite intro.md method.md --out build/` |
 | `config` | Print the resolved configuration | `papers config --json` |
 
+## Merging across branches
+
+Parallel branches or worktrees that add paper notes, attach texts, or log searches otherwise conflict on `references.jsonl` and `.research/papers/search.jsonl` (and resolving a registry conflict by taking one side and rerunning `papers registry build` loses the other branch's `texts[]`). `papers` provides two Git merge rules:
+
+- **Reference registry (`[papers] registry`):** custom merge driver `merge=papers-registry` (`papers registry merge %O %A %B`), which merges entries three-way by key, keeps the union of `texts[]` by path, combines field edits on the same key, and emits conflict markers only on irreconcilable scalar conflicts.
+- **Search log (`[papers] search_log`):** Git's built-in `merge=union`, which keeps every line from both branches of the append-only log.
+
+To enable both rules in a repository, run `papers setup` and commit `.gitattributes`:
+
+```sh
+# In a project repository: updates .gitattributes for [papers] registry and
+# [papers] search_log and registers the merge driver in local .git/config.
+papers setup
+
+# Optional, once per machine: register the merge driver in ~/.gitconfig so
+# fresh clones that already track .gitattributes use it automatically.
+papers setup --global
+```
+
+`papers setup` writes the configured paths to `.gitattributes` (for the defaults: `/references.jsonl merge=papers-registry` and `.research/papers/search.jsonl merge=union`) and sets `merge.papers-registry.driver = papers registry merge %O %A %B`. See [docs/commands.md](docs/commands.md#registry-merge) for full merge semantics.
+
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Success. For `seen`, the work is in the archive. |
-| `1` | A finding at error severity (`registry check`, `verify`, a parse issue in `registry build`, or `cite` with an unknown key). For `card`, the card kept under 80% of its items and was not stored. For `seen`, the work is not in the archive. |
+| `0` | Success. For `seen`, the work is in the archive. For `registry merge`, the merge was clean. |
+| `1` | A finding at error severity (`registry check`, `verify`, a parse issue in `registry build`, or `cite` with an unknown key), or a merge conflict in `registry merge`. For `card`, the card kept under 80% of its items and was not stored. For `seen`, the work is not in the archive. |
 | `2` | Usage error, I/O error, or a failed lookup. |
 
 ## Documentation
