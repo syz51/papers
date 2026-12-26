@@ -408,7 +408,7 @@ fn has_invisible_text_layer(doc: &Document) -> bool {
             || (pages_with_text > 0 && invisible_pages * 2 >= pages_with_text))
 }
 
-fn page_resource_dicts<'a>(doc: &'a Document, page_id: ObjectId) -> Vec<&'a Dictionary> {
+fn page_resource_dicts(doc: &Document, page_id: ObjectId) -> Vec<&Dictionary> {
     let mut dicts = Vec::new();
     if let Ok((inline, ids)) = doc.get_page_resources(page_id) {
         if let Some(d) = inline {
