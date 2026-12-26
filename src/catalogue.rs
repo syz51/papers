@@ -5,6 +5,7 @@
 //! lines. Every extracted value comes from the text; anything the text does not
 //! establish unambiguously stays `None` and, where useful, is reported as an issue.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
@@ -521,13 +522,24 @@ struct EntryParts {
 }
 
 fn split_entry(entry: &str) -> EntryParts {
-    let span = match BOLD.captures(entry) {
-        Some(c) => c.get(0).map(|w| (w.start(), c[1].to_owned(), w.end())),
+    let masked = mask_math_spans(entry);
+    let span = match BOLD.captures(&masked) {
+        Some(c) => match (c.get(0), c.get(1)) {
+            (Some(w), Some(inner)) => Some((
+                w.start(),
+                entry[inner.start()..inner.end()].to_owned(),
+                w.end(),
+            )),
+            _ => None,
+        },
         // The italic pattern's match may include one character on either side.
-        None => ITALIC
-            .captures(entry)
-            .and_then(|c| c.get(1))
-            .map(|m| (m.start() - 1, m.as_str().to_owned(), m.end() + 1)),
+        None => ITALIC.captures(&masked).and_then(|c| c.get(1)).map(|m| {
+            (
+                m.start() - 1,
+                entry[m.start()..m.end()].to_owned(),
+                m.end() + 1,
+            )
+        }),
     };
     let Some((start, title, end)) = span else {
         return EntryParts::default();
@@ -550,10 +562,126 @@ fn split_entry(entry: &str) -> EntryParts {
     }
 }
 
+/// True when `bytes[i]` is preceded by an odd number of ASCII backslashes.
+fn is_escaped(bytes: &[u8], i: usize) -> bool {
+    let mut backslashes = 0;
+    let mut j = i;
+    while j > 0 && bytes[j - 1] == b'\\' {
+        backslashes += 1;
+        j -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+/// First unescaped `$` at or after `from`.
+fn find_unescaped_dollar(bytes: &[u8], from: usize) -> Option<usize> {
+    (from..bytes.len()).find(|&j| bytes[j] == b'$' && !is_escaped(bytes, j))
+}
+
+/// First unescaped `$$` at or after `from`.
+fn find_unescaped_double_dollar(bytes: &[u8], from: usize) -> Option<usize> {
+    (from..bytes.len().saturating_sub(1))
+        .find(|&j| bytes[j] == b'$' && bytes[j + 1] == b'$' && !is_escaped(bytes, j))
+}
+
+/// Sorted, non-overlapping byte ranges `(start, end)` of inline (`$...$`) and
+/// display (`$$...$$`) LaTeX math spans in `s`, respecting escaped `\$`.
+///
+/// Inline `$...$` follows standard Markdown/Pandoc math rules: the opening `$`
+/// must not be followed by whitespace, the closing `$` must not be preceded by
+/// whitespace or followed by an ASCII digit, and the span must be non-empty
+/// with no unescaped `$` inside.
+fn math_spans(s: &str) -> Vec<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < len {
+        if bytes[i] != b'$' || is_escaped(bytes, i) {
+            i += 1;
+            continue;
+        }
+        // Display math: `$$...$$`
+        if i + 1 < len && bytes[i + 1] == b'$' {
+            if let Some(close) = find_unescaped_double_dollar(bytes, i + 2)
+                && close > i + 2
+            {
+                spans.push((i, close + 2));
+                i = close + 2;
+                continue;
+            }
+            // Unmatched or empty `$$`: skip both `$` so the second is not
+            // misread as an inline opening delimiter.
+            i += 2;
+            continue;
+        }
+        // Inline math: `$...$`
+        let content_start = i + 1;
+        if content_start >= len
+            || s[content_start..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace)
+        {
+            i += 1;
+            continue;
+        }
+        if let Some(close) = find_unescaped_dollar(bytes, content_start)
+            && close > content_start
+            && !s[..close]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace)
+            && !bytes.get(close + 1).is_some_and(u8::is_ascii_digit)
+        {
+            spans.push((i, close + 1));
+            i = close + 1;
+            continue;
+        }
+        i += 1;
+    }
+    spans
+}
+
+/// Replaces every byte inside a LaTeX math span with `'x'`, preserving byte
+/// offsets so title-delimiter patterns ignore `*` inside `$...$` and `$$...$$`.
+fn mask_math_spans(s: &str) -> Cow<'_, str> {
+    let spans = math_spans(s);
+    if spans.is_empty() {
+        return Cow::Borrowed(s);
+    }
+    let mut bytes = s.as_bytes().to_vec();
+    for (start, end) in spans {
+        bytes[start..end].fill(b'x');
+    }
+    // Every math span starts and ends at an ASCII `$` (a UTF-8 boundary), and
+    // replacing its bytes with ASCII `b'x'` keeps the buffer valid UTF-8.
+    Cow::Owned(String::from_utf8(bytes).expect("ASCII replacement preserves UTF-8"))
+}
+
+/// Removes Markdown emphasis markers (`*`, `` ` ``) outside LaTeX math spans
+/// while keeping everything inside math spans intact.
+fn strip_emphasis_outside_math(s: &str) -> String {
+    let spans = math_spans(s);
+    if spans.is_empty() {
+        return s.replace(['*', '`'], "");
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut cursor = 0;
+    for (start, end) in spans {
+        out.extend(s[cursor..start].chars().filter(|c| !matches!(c, '*' | '`')));
+        out.push_str(&s[start..end]);
+        cursor = end;
+    }
+    out.extend(s[cursor..].chars().filter(|c| !matches!(c, '*' | '`')));
+    out
+}
+
 /// Squashed text without emphasis markers, backticks, or a trailing period
 /// (kept after an initial or a common abbreviation such as `Inc.`).
+/// Inline LaTeX math spans (`$...$`, `$$...$$`) keep their contents verbatim.
 fn clean_value(s: &str) -> String {
-    let s = squash(&s.replace(['*', '`'], ""));
+    let s = squash(&strip_emphasis_outside_math(s));
     let s = s.trim().trim_end_matches([',', ';', ':']).trim();
     if let Some(stripped) = s.strip_suffix("..") {
         return format!("{stripped}.");
@@ -1538,5 +1666,147 @@ Inspection depth: original page fetched; abstract only.
         let p = parse(text, "r.md");
         assert_eq!(p.records[0].ids.doi, None);
         assert_eq!(p.issues[0].rule, "ambiguous-id");
+    }
+
+    #[test]
+    fn preserves_asterisks_inside_latex_math_in_titles_and_venues() {
+        let catalogue = "\
+## Reference 1
+
+[1] Doe, Jane. **An empirical edge law $t^* \\approx 4\\pi\\lambda^2$ in graphs**. *Journal of $C^*$-Algebras*, 2025. [Original](https://example.org/1).
+
+Inspection depth: abstract.
+
+## Reference 2
+
+[2] Roe, Rick. *An empirical edge law $t^* \\approx 4\\pi\\lambda^2$ in graphs*. *Proc. $C^*$-Conference*, 2025. [Original](https://example.org/2).
+
+Inspection depth: abstract.
+
+## Reference 3
+
+[3] Okafor, Ada. **The biconjugate $f^{**}$ and *emphasis* with `code`**. Venue, 2025.
+
+Inspection depth: abstract.
+
+## Reference 4
+
+[4] Ito, Mo. *The biconjugate $f^{**}$ and $g^{**}$*. Venue, 2025.
+
+Inspection depth: abstract.
+
+## Reference 5
+
+[5] Park, Lu. **$t^*$**. Venue, 2025.
+
+Inspection depth: abstract.
+
+## Reference 6
+
+[6] Tran, Sam. *$t^*$*. Venue, 2025.
+
+Inspection depth: abstract.
+
+## Reference 7
+
+[7] Kim, Sora. **A \\$5 study of $t^*$ and $\\$x^* + \\$5$ with *note***. Venue, 2025.
+
+Inspection depth: abstract.
+
+## Reference 8
+
+[8] Lee, Jin-Ho. **Costs $5**. Venue ($10), 2025.
+
+Inspection depth: abstract.
+
+## Reference 9
+
+[9] Wu, Hana. **Costs $5 and $t^*$**. Venue, 2025.
+
+Inspection depth: abstract.
+
+## Reference 10
+
+[10] Silva, Ana. **Über $α^* + t^* \\approx 4\\pi\\lambda^2$ — cafés**. Venue, 2025.
+
+Inspection depth: abstract.
+
+## Reference 11
+
+[11] Li, Bo. **Edge law $$t^* \\approx 4\\pi\\lambda^2$$ and `backticks`**. [Original](https://example.org/11).
+
+Venue reported in source metadata: *Annals of $L^*$-Theory*.
+Inspection depth: abstract.
+
+## Reference 12
+
+[12] Ma, Tao. **Lines $a^* \\\\$ and *tail***. Venue, 2025.
+
+Inspection depth: abstract.
+";
+        let p = parse(catalogue, "docs/references.md");
+        assert!(p.issues.is_empty(), "{:?}", p.issues);
+
+        let r1 = get(&p, "1");
+        assert_eq!(
+            r1.title.as_deref(),
+            Some(r"An empirical edge law $t^* \approx 4\pi\lambda^2$ in graphs")
+        );
+        assert_eq!(r1.venue.as_deref(), Some("Journal of $C^*$-Algebras, 2025"));
+
+        let r2 = get(&p, "2");
+        assert_eq!(
+            r2.title.as_deref(),
+            Some(r"An empirical edge law $t^* \approx 4\pi\lambda^2$ in graphs")
+        );
+        assert_eq!(r2.venue.as_deref(), Some("Proc. $C^*$-Conference, 2025"));
+
+        assert_eq!(
+            get(&p, "3").title.as_deref(),
+            Some("The biconjugate $f^{**}$ and emphasis with code")
+        );
+        assert_eq!(
+            get(&p, "4").title.as_deref(),
+            Some("The biconjugate $f^{**}$ and $g^{**}$")
+        );
+        assert_eq!(get(&p, "5").title.as_deref(), Some("$t^*$"));
+        assert_eq!(get(&p, "6").title.as_deref(), Some("$t^*$"));
+        assert_eq!(
+            get(&p, "7").title.as_deref(),
+            Some(r"A \$5 study of $t^*$ and $\$x^* + \$5$ with note")
+        );
+        assert_eq!(get(&p, "8").title.as_deref(), Some("Costs $5"));
+        assert_eq!(get(&p, "8").venue.as_deref(), Some("Venue ($10), 2025"));
+        assert_eq!(get(&p, "9").title.as_deref(), Some("Costs $5 and $t^*$"));
+        assert_eq!(
+            get(&p, "10").title.as_deref(),
+            Some(r"Über $α^* + t^* \approx 4\pi\lambda^2$ — cafés")
+        );
+        let r11 = get(&p, "11");
+        assert_eq!(
+            r11.title.as_deref(),
+            Some(r"Edge law $$t^* \approx 4\pi\lambda^2$$ and backticks")
+        );
+        assert_eq!(r11.venue.as_deref(), Some("Annals of $L^*$-Theory"));
+        assert_eq!(
+            get(&p, "12").title.as_deref(),
+            Some(r"Lines $a^* \\$ and tail")
+        );
+    }
+
+    #[test]
+    fn clean_value_strips_emphasis_outside_math_only() {
+        assert_eq!(
+            clean_value(r"**An empirical edge law $t^* \approx 4\pi\lambda^2$ and `code`.**"),
+            r"An empirical edge law $t^* \approx 4\pi\lambda^2$ and code"
+        );
+        assert_eq!(
+            clean_value(r"*Plain* `code` and **bold** without math."),
+            "Plain code and bold without math"
+        );
+        assert_eq!(
+            clean_value(r"Making $$ and *plain* $a^* + b^*$."),
+            "Making $$ and plain $a^* + b^*$"
+        );
     }
 }

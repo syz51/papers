@@ -524,3 +524,67 @@ fn build_keeps_vanished_keys_and_names_registry_remove() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn catalogue_build_preserves_asterisks_inside_inline_latex_math() {
+    let dir = project("latex-math", "catalogue = \"refs.md\"\n");
+    std::fs::write(
+        dir.join("refs.md"),
+        "\
+## Reference 1
+
+[1] Ann Lee. **An empirical edge law $t^* \\approx 4\\pi\\lambda^2$ in graphs**. *Journal of $C^*$-Algebras*, 2025. https://example.org/1
+
+Inspection depth: abstract.
+
+## Reference 2
+
+[2] Bo Chen. *An empirical edge law $t^* \\approx 4\\pi\\lambda^2$ with `code`*. Venue, 2025. https://example.org/2
+
+Inspection depth: abstract.
+
+## Reference 3
+
+[3] Cy Okafor. **The biconjugate $f^{**}$ and *emphasis***. Venue, 2025. https://example.org/3
+
+Inspection depth: abstract.
+",
+    )
+    .unwrap();
+
+    let build = papers(&dir, &["registry", "build"]);
+    let stderr = String::from_utf8_lossy(&build.stderr);
+    assert!(build.status.success(), "{stderr}");
+    assert_eq!(
+        titles(&dir),
+        [
+            (
+                "1".to_owned(),
+                Some(r"An empirical edge law $t^* \approx 4\pi\lambda^2$ in graphs".to_owned()),
+            ),
+            (
+                "2".to_owned(),
+                Some(r"An empirical edge law $t^* \approx 4\pi\lambda^2$ with code".to_owned()),
+            ),
+            (
+                "3".to_owned(),
+                Some("The biconjugate $f^{**}$ and emphasis".to_owned()),
+            ),
+        ]
+    );
+    let r1: serde_json::Value = serde_json::from_str(&entry(&dir, "1")).unwrap();
+    assert_eq!(r1["venue"], "Journal of $C^*$-Algebras, 2025");
+
+    let check = papers(&dir, &["registry", "check", "--format", "jsonl"]);
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&check.stdout).trim().is_empty(),
+        "{}",
+        String::from_utf8_lossy(&check.stdout)
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
