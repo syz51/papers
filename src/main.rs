@@ -5172,7 +5172,7 @@ fn verify(http: &Http, config: &config::Config, o: &VerifyOptions) -> Result<boo
         counts.join(", ")
     );
     if o.record && registry.is_some() {
-        let today = jiff::Zoned::now().date().to_string();
+        let today = jiff::ZonedDateTime::now().date().to_string();
         let results: HashMap<&str, registry::Verified> = subjects
             .iter()
             .zip(&outcomes)
@@ -5358,7 +5358,7 @@ fn write_stub(
     let template_path = &config.template;
     let template = std::fs::read_to_string(template_path)
         .map_err(|e| format!("template {}: {e}", template_path.display()))?;
-    let added = jiff::Zoned::now().date().to_string();
+    let added = jiff::ZonedDateTime::now().date().to_string();
     let note = notes::stub_fields(fields, &template, &added)?;
     if !write {
         print!("{note}");
