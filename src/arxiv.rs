@@ -1016,31 +1016,32 @@ mod tests {
                 include_str!("../tests/fixtures/arxiv-empty.xml"),
             )
         };
-        // Budget of 3s fits a 1s 429 cooldown + a 1s retry cooldown.
+        // Budget of 4s fits a 1s 429 cooldown + a 1s retry cooldown with room
+        // for scheduler jitter.
         let (base_fit, server_fit) = serve(vec![
             response("429 Too Many Requests", &["Retry-After: 1"], ""),
             empty(),
             empty(),
         ]);
-        let http_fit = Http::new().with_max_wait(Duration::from_secs(3));
+        let http_fit = Http::new().with_max_wait(Duration::from_secs(4));
         let start = Instant::now();
         let found = Client::at(&http_fit, &format!("{base_fit}/api/query"))
             .search("all:synthetic", Sort::Submitted, 10)
             .unwrap();
         let elapsed = start.elapsed();
         assert!(elapsed >= Duration::from_millis(1800), "{elapsed:?}");
-        assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
         assert_eq!(server_fit.join().unwrap().len(), 3);
         assert!(found.rate_limited_zero);
 
-        // Budget of 2s fits the first 1s 429 cooldown but leaves <1s, so the
-        // extra retry wait is skipped instead of exceeding --max-wait, while
-        // still flagging the suspect zero.
+        // Budget of 1.5s fits the first 1s 429 cooldown (~1s) but leaves ~0.5s
+        // (<1s), so the extra retry wait is skipped instead of exceeding
+        // --max-wait, while still flagging the suspect zero.
         let (base_tight, server_tight) = serve(vec![
             response("429 Too Many Requests", &["Retry-After: 1"], ""),
             empty(),
         ]);
-        let http_tight = Http::new().with_max_wait(Duration::from_secs(2));
+        let http_tight = Http::new().with_max_wait(Duration::from_millis(1500));
         let start = Instant::now();
         let found = Client::at(&http_tight, &format!("{base_tight}/api/query"))
             .search("all:synthetic", Sort::Submitted, 10)
