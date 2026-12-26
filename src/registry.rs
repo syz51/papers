@@ -166,7 +166,11 @@ impl Extraction {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Source {
     pub path: String,
-    pub line: usize,
+    /// Optional legacy line number kept when reading older registries;
+    /// `registry build` omits it so edits to one entry do not shift and
+    /// rewrite every later registry line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -467,7 +471,25 @@ mod tests {
         let r = &records[0];
         assert_eq!(r.ids.arxiv.as_deref(), Some("2601.00001"));
         assert_eq!(r.verified.as_ref().unwrap().status, "match");
+        assert_eq!(r.source.as_ref().unwrap().line, Some(3015));
         assert_eq!(render(&records).trim_end(), LINE);
+    }
+
+    #[test]
+    fn omits_source_line_when_none() {
+        let mut r = Reference::new("1".into());
+        r.source = Some(Source {
+            path: "docs/references.md".into(),
+            line: None,
+        });
+        let rendered = render(&[r.clone()]);
+        assert!(
+            rendered.contains(r#""source":{"path":"docs/references.md"}"#),
+            "{rendered}"
+        );
+        assert!(!rendered.contains(r#""line""#), "{rendered}");
+        let parsed = parse(&rendered, "r.jsonl").unwrap();
+        assert_eq!(parsed, vec![r]);
     }
 
     #[test]

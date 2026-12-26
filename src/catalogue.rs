@@ -33,6 +33,9 @@ pub struct Issue {
 pub struct Parsed {
     pub records: Vec<Reference>,
     pub issues: Vec<Issue>,
+    /// 1-based entry line in the catalogue for each parsed key (not stored in
+    /// the registry, used for diagnostics during `registry check`).
+    pub lines: BTreeMap<String, usize>,
 }
 
 macro_rules! re {
@@ -161,7 +164,8 @@ pub fn parse(text: &str, source_path: &str) -> Parsed {
             continue;
         }
         seen.insert(section.key.clone(), section.heading_line);
-        let (record, mut issues, mut found) = parse_section(section, source_path);
+        let (record, mut issues, mut found, entry_line) = parse_section(section, source_path);
+        parsed.lines.insert(section.key.clone(), entry_line);
         parsed.records.push(record);
         parsed.issues.append(&mut issues);
         aliases.append(&mut found);
@@ -215,7 +219,7 @@ fn apply_duplicates(parsed: &mut Parsed, aliases: Vec<(String, String, usize)>, 
     }
 }
 
-type SectionResult = (Reference, Vec<Issue>, Vec<(String, String, usize)>);
+type SectionResult = (Reference, Vec<Issue>, Vec<(String, String, usize)>, usize);
 
 fn parse_section(section: &Section, source_path: &str) -> SectionResult {
     let key = section.key.clone();
@@ -283,7 +287,7 @@ fn parse_section(section: &Section, source_path: &str) -> SectionResult {
     };
     record.source = Some(Source {
         path: source_path.to_owned(),
-        line: entry.map_or(section.heading_line, |(n, _)| n),
+        line: None,
     });
 
     let label = |re: &Regex| {
@@ -432,7 +436,7 @@ fn parse_section(section: &Section, source_path: &str) -> SectionResult {
             aliases.push((dup, survivor, n));
         }
     }
-    (record, issues, aliases)
+    (record, issues, aliases, entry_line)
 }
 
 re!(
@@ -1137,7 +1141,9 @@ Example Corp. **Pricing Notes.** Official web page, date not stated. https://exa
             "negated full read is ignored"
         );
         assert_eq!(r.kind.as_deref(), Some("paper"));
-        assert_eq!(r.source.as_ref().unwrap().line, 9);
+        assert_eq!(r.source.as_ref().unwrap().path, "docs/references.md");
+        assert_eq!(r.source.as_ref().unwrap().line, None);
+        assert_eq!(p.lines.get("1"), Some(&9));
         assert_eq!(r.duplicate_of, None);
 
         let r = get(&p, "2");
