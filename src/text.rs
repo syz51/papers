@@ -178,7 +178,7 @@ pub fn venue_key(s: &str) -> String {
 
 /// Letters of Han, kana and Hangul, scripts written without spaces between
 /// words. Kana punctuation (・, ゠) and the voicing marks are not letters.
-fn is_cjk(c: char) -> bool {
+pub fn is_cjk(c: char) -> bool {
     matches!(c,
         '\u{1100}'..='\u{11FF}' // Hangul Jamo
         | '\u{3005}'..='\u{3007}' // 々 〆 〇

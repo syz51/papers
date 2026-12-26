@@ -33,7 +33,7 @@ const MAX_RETRY_AFTER_S: u64 = 300;
 /// further 429 in a row, up to [`COOLDOWN_MAX_S`], whatever `Retry-After` says.
 /// So the third 429 in a row starts a cooldown longer than [`COOLDOWN_WAIT_S`]:
 /// the host gets no more requests until it ends.
-const COOLDOWN_BASE_S: u64 = 30;
+pub(crate) const COOLDOWN_BASE_S: u64 = 30;
 const COOLDOWN_MAX_S: u64 = 3600;
 /// The longest cooldown a request waits out; a longer one fails it at once.
 const COOLDOWN_WAIT_S: u64 = 60;
@@ -141,6 +141,10 @@ pub struct Reply {
     pub content_type: String,
     /// URL after redirects.
     pub url: String,
+    /// True when this request hit HTTP 429 or waited out a host 429 cooldown.
+    pub rate_limited: bool,
+    /// Longest 429 cooldown wait observed while fulfilling this request.
+    pub rate_limit_wait: Duration,
 }
 
 impl Reply {
@@ -216,10 +220,35 @@ impl Http {
         Ok(reply)
     }
 
+    /// Waits `wait` when this client's optional wait budget can fit it (calling
+    /// `before_sleep` once it commits to waiting). Returns `false` without
+    /// sleeping when the budget would be exceeded or is exhausted.
+    pub(crate) fn wait_in_budget(&self, wait: Duration, before_sleep: impl FnOnce()) -> bool {
+        if let Some(b) = &self.budget {
+            if b.limit.is_zero() {
+                return false;
+            }
+            let rem = b.remaining();
+            if wait > rem || rem.is_zero() {
+                return false;
+            }
+        }
+        before_sleep();
+        if !wait.is_zero() {
+            sleep(wait);
+        }
+        true
+    }
+
     fn fetch(&self, req: &Get) -> Result<Reply, String> {
         let mut url = req.url.to_owned();
+        let mut rate_limited = false;
+        let mut rate_limit_wait = Duration::ZERO;
         for _ in 0..=MAX_REDIRECTS {
-            match self.get_once(&url, req).map_err(|e| redact(&e, &url))? {
+            match self
+                .get_once(&url, req, &mut rate_limited, &mut rate_limit_wait)
+                .map_err(|e| redact(&e, &url))?
+            {
                 Ok(reply) => return Ok(reply),
                 Err(next) => url = next,
             }
@@ -229,7 +258,13 @@ impl Http {
     }
 
     /// One URL with retries: `Ok(Ok(reply))`, or `Ok(Err(location))` for a redirect.
-    fn get_once(&self, url: &str, req: &Get) -> Result<Result<Reply, String>, String> {
+    fn get_once(
+        &self,
+        url: &str,
+        req: &Get,
+        rate_limited: &mut bool,
+        rate_limit_wait: &mut Duration,
+    ) -> Result<Result<Reply, String>, String> {
         let host = host(url)?;
         let site = authority(url)?;
         let cooldown = cooldown_dir()?.join(cooldown_file_name(&site));
@@ -279,27 +314,35 @@ impl Http {
                 },
             )?;
             let (reason, after) = match outcome {
-                Attempt::Done(reply) => return Ok(Ok(reply)),
+                Attempt::Done(mut reply) => {
+                    reply.rate_limited = *rate_limited;
+                    reply.rate_limit_wait = *rate_limit_wait;
+                    return Ok(Ok(reply));
+                }
                 Attempt::Redirect(location) => return Ok(Err(location)),
                 Attempt::Fail(message) => return Err(message),
                 Attempt::Retry { reason, after } => (reason, after),
                 Attempt::RateLimited {
                     reason, cooldown, ..
                 } => {
+                    *rate_limited = true;
                     if attempt == req.attempts {
                         return Err(format!(
                             "{reason} from {url} (gave up after {} attempts)",
                             req.attempts
                         ));
                     }
-                    self.wait_cooldown(&cooldown, &site, url)?;
+                    let waited = self.wait_cooldown(&cooldown, &site, url)?;
+                    *rate_limit_wait = (*rate_limit_wait).max(waited);
                     continue;
                 }
                 Attempt::Cooling(current) => {
+                    *rate_limited = true;
                     if attempt == req.attempts {
                         return Err(current.refusal(&site, url));
                     }
-                    self.wait_cooldown(&current, &site, url)?;
+                    let waited = self.wait_cooldown(&current, &site, url)?;
+                    *rate_limit_wait = (*rate_limit_wait).max(waited);
                     continue;
                 }
             };
@@ -336,14 +379,15 @@ impl Http {
 
     /// Waits out a host cooldown when it fits inside both [`COOLDOWN_WAIT_S`]
     /// and this client's optional wait budget; otherwise fails immediately.
-    fn wait_cooldown(&self, current: &Cooldown, site: &str, url: &str) -> Result<(), String> {
+    fn wait_cooldown(&self, current: &Cooldown, site: &str, url: &str) -> Result<Duration, String> {
         let wait_ms = current.until_ms.saturating_sub(now_ms());
         if wait_ms > u128::from(COOLDOWN_WAIT_S) * 1000 {
             return Err(current.refusal(site, url));
         }
+        let wait = Duration::from_millis(wait_ms as u64);
         if let Some(b) = &self.budget {
             let rem = b.remaining();
-            if Duration::from_millis(wait_ms as u64) > rem || rem.is_zero() {
+            if wait > rem || rem.is_zero() {
                 return Err(current.budget_refusal(site, url, wait_ms, b.limit));
             }
         }
@@ -353,9 +397,9 @@ impl Http {
                 wait_ms.div_ceil(1000)
             );
             eprintln!("{}", redact(&notice, url));
-            sleep(Duration::from_millis(wait_ms as u64));
+            sleep(wait);
         }
-        Ok(())
+        Ok(wait)
     }
 
     fn attempt(&self, url: &str, host: &str, req: &Get) -> Attempt {
@@ -449,6 +493,8 @@ impl Http {
                 body,
                 content_type,
                 url: url.to_owned(),
+                rate_limited: false,
+                rate_limit_wait: Duration::ZERO,
             }),
             Err(ureq::Error::BodyExceedsLimit(limit)) => {
                 Attempt::Fail(format!("response from {url} exceeds {limit} bytes"))
@@ -519,6 +565,8 @@ fn read_cache(path: &Path, url: &str, now: u64) -> Option<Reply> {
         body: entry.body.into_bytes(),
         content_type: entry.content_type,
         url: entry.final_url,
+        rate_limited: false,
+        rate_limit_wait: Duration::ZERO,
     })
 }
 
@@ -1012,6 +1060,8 @@ pub(crate) fn seed_cache(dir: &Path, url: &str, status: u16, body: &str) {
         body: body.as_bytes().to_vec(),
         content_type: "application/json".into(),
         url: url.into(),
+        rate_limited: false,
+        rate_limit_wait: Duration::ZERO,
     };
     write_cache(&cache_path(dir, url).unwrap(), url, &reply);
 }
@@ -1117,6 +1167,8 @@ mod tests {
             body: b"{\"x\":1}".to_vec(),
             content_type: "application/json".into(),
             url: url.into(),
+            rate_limited: false,
+            rate_limit_wait: Duration::ZERO,
         };
         write_cache(&path, url, &reply);
         let now = now_s();

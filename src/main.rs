@@ -20,6 +20,7 @@ mod finding;
 mod graph;
 mod http;
 mod id;
+mod next;
 mod notes;
 mod openalex;
 mod pdf;
@@ -36,6 +37,7 @@ mod structure;
 mod text;
 mod verify;
 mod work;
+mod worktree;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
@@ -157,19 +159,30 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Download an open-access PDF of a paper and extract its text; the last
-    /// stdout line is the text's manifest {path, sha256, origin, retrieved,
-    /// extraction, pdf_sha256} as JSON.
+    /// Download an open-access PDF of a paper (or read a local PDF with --file)
+    /// and extract its text; the last stdout line is the text's manifest
+    /// {path, sha256, origin, retrieved, extraction, pdf_sha256} as JSON.
     Read {
-        #[arg(required_unless_present = "key", value_name = "REF")]
+        #[arg(
+            required_unless_present_any = ["key", "file"],
+            conflicts_with = "file",
+            value_name = "REF"
+        )]
         /// An arXiv id, DOI, SSRN or NBER URL, or the http(s) URL of an open PDF
         /// or landing page. With --key, read for that entry instead of its own
         /// ids, always downloading it (with --record, it replaces the entry's
         /// text).
         reference: Option<String>,
+        /// Read a local PDF file instead of downloading one; copies it into
+        /// --out, extracts its text, and records its pdf_sha256.
+        #[arg(long, alias = "pdf", value_name = "PATH")]
+        file: Option<PathBuf>,
+        /// Origin URL to record for a local PDF (with --file).
+        #[arg(long, requires = "file", value_name = "URL")]
+        origin: Option<String>,
         /// Read the registry entry with this key (its arXiv version, DOI, or URL,
-        /// unless REF is given); files are named after the key, or after the
-        /// entry's plain text when that has another name (`coral.txt` gives
+        /// unless REF or --file is given); files are named after the key, or after
+        /// the entry's plain text when that has another name (`coral.txt` gives
         /// `coral.pdf`).
         #[arg(long, value_name = "KEY")]
         key: Option<String>,
@@ -216,9 +229,10 @@ enum Command {
         #[arg(long, value_enum, default_value_t = finding::Format::Text)]
         format: finding::Format,
     },
-    /// Report whether a work is already in the registry or notes, by DOI, arXiv id,
-    /// URL, or normalized title; prints matching keys. When an arXiv id has no local
-    /// match, resolves its arXiv metadata and matches by DOI or normalized title.
+    /// Report whether a work is already in the registry or notes (including
+    /// other git worktrees' registries), by DOI, arXiv id, URL, or normalized
+    /// title; prints matching keys. When an arXiv id has no local match,
+    /// resolves its arXiv metadata and matches by DOI or normalized title.
     /// Exit 0 if seen, 1 if not.
     Seen {
         #[arg(
@@ -230,9 +244,27 @@ enum Command {
         /// Look the work up by title (case, accents, and punctuation ignored).
         #[arg(long, value_name = "TITLE")]
         title: Option<String>,
-        /// One JSON object per match: key, origin, by.
+        /// One JSON object per match: key, origin, by (plus branch for another worktree).
         #[arg(long)]
         json: bool,
+    },
+    /// Print the next free numeric catalogue reference number across this
+    /// checkout, the default branch, and every other `git worktree list`
+    /// checkout, reserving it in the main checkout's ignored state directory
+    /// so concurrent worktrees do not take the same number.
+    Next {
+        /// How many consecutive numbers to print (and reserve), one per line.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..=1000))]
+        count: u64,
+        /// Only print the number(s); do not record a reservation.
+        #[arg(long)]
+        peek: bool,
+        /// Numbered Markdown catalogue (overrides [papers] catalogue).
+        #[arg(long, value_name = "PATH")]
+        catalogue: Option<PathBuf>,
+        /// Registry file (overrides [papers] registry).
+        #[arg(long, value_name = "PATH")]
+        registry: Option<PathBuf>,
     },
     /// List the works a paper cites (OpenAlex, else Semantic Scholar, else the
     /// registered paper's local text), marking those already in the registry or notes.
@@ -338,8 +370,9 @@ enum Command {
         #[arg(long, conflicts_with = "key")]
         cap: Option<u32>,
     },
-    /// Build, check, or merge the reference registry (rf.reference/1 JSONL),
-    /// attach a text to an entry, or fill abstracts.
+    /// Build, check, remove vanished entries from, or merge the reference
+    /// registry (rf.reference/1 JSONL), attach a text to an entry, or fill
+    /// abstracts.
     Registry {
         #[command(subcommand)]
         action: RegistryAction,
@@ -466,6 +499,19 @@ enum RegistryAction {
         source: RegistrySource,
         #[arg(long, value_enum, default_value_t = finding::Format::Text)]
         format: finding::Format,
+    },
+    /// Remove entries whose key is no longer given by the source (notes or
+    /// catalogue), leaving every other entry and its texts unchanged. Refuses
+    /// with exit 1 if any named key is still in the source.
+    Remove {
+        /// Registry key(s) to remove.
+        #[arg(value_name = "KEY", required = true)]
+        keys: Vec<String>,
+        #[command(flatten)]
+        source: RegistrySource,
+        /// Print what would be removed; write nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Record a text file already in the project (fetched by hand, or by another
     /// tool) in an entry's `texts`, with its sha256. Replaces a text at the same path,
@@ -1228,6 +1274,8 @@ fn main() -> ExitCode {
         }
         Command::Read {
             reference,
+            file,
+            origin,
             key,
             out,
             record,
@@ -1239,6 +1287,8 @@ fn main() -> ExitCode {
             &config,
             &ReadOptions {
                 reference,
+                file,
+                origin,
                 key,
                 out,
                 record,
@@ -1286,6 +1336,12 @@ fn main() -> ExitCode {
             title.as_deref(),
             json,
         ),
+        Command::Next {
+            count,
+            peek,
+            catalogue,
+            registry,
+        } => next_cmd(config, count, peek, catalogue, registry),
         Command::Refs { args } => refs_cmd(&http, &config, &args),
         Command::CitedBy { args, since, sort } => citations(
             &http,
@@ -1543,6 +1599,30 @@ fn cite_docs(config: &config::Config, o: &CiteOptions) -> Result<bool, String> {
     Ok(true)
 }
 
+fn next_cmd(
+    mut config: config::Config,
+    count: u64,
+    peek: bool,
+    catalogue: Option<PathBuf>,
+    registry_path: Option<PathBuf>,
+) -> Result<bool, String> {
+    let cwd = std::env::current_dir().map_err(|e| format!("current directory: {e}"))?;
+    if let Some(path) = registry_path {
+        config.registry = config::normalize(&cwd.join(path));
+    }
+    if let Some(path) = catalogue {
+        config.catalogue = Some(config::normalize(&cwd.join(path)));
+    }
+    let result = next::next_numbers(&config, count, peek)?;
+    for notice in &result.notices {
+        eprintln!("papers: note: {notice}");
+    }
+    for n in result.numbers {
+        println!("{n}");
+    }
+    Ok(true)
+}
+
 fn seen(
     arxiv: &Client,
     config: &config::Config,
@@ -1550,7 +1630,10 @@ fn seen(
     title: Option<&str>,
     json: bool,
 ) -> Result<bool, String> {
-    let index = seen::Index::load(config)?;
+    let (index, notices) = seen::Index::load_with_worktrees(config)?;
+    for notice in &notices {
+        eprintln!("papers: note: {notice}");
+    }
     if !index.loaded {
         return Err(format!(
             "nothing to look in: no registry {} and no notes directory {}",
@@ -1565,7 +1648,8 @@ fn seen(
             ..seen::Query::default()
         },
     };
-    let hits = seen::lookup_or_resolve(&index, &query, arxiv)?;
+    let hits =
+        seen::suppress_redundant_worktree_hits(seen::lookup_or_resolve(&index, &query, arxiv)?);
     for h in &hits {
         if json {
             println!("{}", serde_json::to_string(h).expect("hits serialize"));
@@ -1748,6 +1832,15 @@ fn registry(
         RegistryAction::Check { source, format } => {
             let from = apply(&mut config, source);
             registry_cmd::check(&config, from, format)
+        }
+        RegistryAction::Remove {
+            keys,
+            source,
+            dry_run,
+        } => {
+            let from = apply(&mut config, source);
+            let from = from.unwrap_or_else(|| registry_cmd::default_from(&config));
+            registry_cmd::remove(&config, from, &keys, dry_run)
         }
         RegistryAction::Attach {
             key,
@@ -2461,6 +2554,9 @@ fn fetch_title(
     Ok(true)
 }
 
+const ARXIV_RATE_LIMITED_ZERO_WARNING: &str =
+    "papers: warning: arXiv rate-limited this run; 0 results may be false, re-run later";
+
 fn search(
     client: &Client,
     config: &config::Config,
@@ -2483,7 +2579,14 @@ fn search(
             since: None,
         },
     );
-    let (total, results) = client.search(query, sort, max)?;
+    let found = client.search(query, sort, max)?;
+    let (total, results) = (found.total, found.papers);
+    if found.rate_limited_zero {
+        for line in result_lines(query, total, results.len(), hint, true) {
+            eprintln!("{line}");
+        }
+        return Ok(false);
+    }
     let index = seen::Index::load(config)?;
     log_searches(config, out, &index, |index| {
         let found: Vec<searchlog::Found> = results.iter().map(paper_found).collect();
@@ -2491,7 +2594,7 @@ fn search(
         params["total"] = total.into();
         vec![searchlog::Entry::new("arxiv", words, params, &found, index)]
     })?;
-    for line in result_lines(query, total, results.len(), hint) {
+    for line in result_lines(query, total, results.len(), hint, false) {
         eprintln!("{line}");
     }
     for paper in &results {
@@ -2505,13 +2608,24 @@ fn search(
     Ok(true)
 }
 
-/// The stderr lines after an arXiv search: the result count, then `hint` when
-/// nothing matched.
-fn result_lines(query: &str, total: u64, shown: usize, hint: Option<&str>) -> Vec<String> {
+/// The stderr lines after an arXiv search: the result count, then either the
+/// rate-limit warning (when 0 results followed a 429) or `hint` when nothing
+/// matched.
+fn result_lines(
+    query: &str,
+    total: u64,
+    shown: usize,
+    hint: Option<&str>,
+    rate_limited_zero: bool,
+) -> Vec<String> {
     let mut lines = vec![format!(
         "papers: {total} results for {query} (showing {shown})"
     )];
-    lines.extend(hint.filter(|_| total == 0).map(str::to_owned));
+    if rate_limited_zero {
+        lines.push(ARXIV_RATE_LIMITED_ZERO_WARNING.to_owned());
+    } else {
+        lines.extend(hint.filter(|_| total == 0).map(str::to_owned));
+    }
     lines
 }
 
@@ -3404,6 +3518,8 @@ fn url_candidates(input: &str) -> Vec<Candidate> {
 #[derive(Clone)]
 struct ReadOptions {
     reference: Option<String>,
+    file: Option<PathBuf>,
+    origin: Option<String>,
     key: Option<String>,
     out: Option<PathBuf>,
     record: bool,
@@ -3455,6 +3571,21 @@ fn url_file_name(url: &str) -> Option<String> {
     let stem = stem.trim_end_matches(['-', '_', '.']);
     let hash = &http::sha256_hex(normal.as_bytes())[..8];
     Some(file_name_key(&format!("{host}_{stem}_{hash}")))
+}
+
+/// A file-name stem for a local PDF read without `--key`: its file stem plus
+/// 8 hex digits of its sha256 so two local files with the same name never
+/// overwrite each other.
+fn local_file_name(path: &Path, bytes: &[u8]) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let stem: String = stem.chars().take(60).collect();
+    let stem = stem.trim_end_matches(['-', '_', '.']);
+    let stem = if stem.is_empty() { "pdf" } else { stem };
+    let hash = &http::sha256_hex(bytes)[..8];
+    file_name_key(&format!("{stem}_{hash}"))
 }
 
 /// Where `read` and `registry record-pdfs` keep texts when no directory is
@@ -3598,6 +3729,9 @@ fn read(
     if o.record && o.key.is_none() {
         return Err("--record adds the text to a registry entry; name it with --key".to_owned());
     }
+    if o.file.is_some() {
+        return read_local_file(config, o, pdftotext);
+    }
     // A REF given with the key is a copy to fetch for the entry: a text it
     // already has would otherwise answer the run.
     if let (Some(given), Some(key), false) = (&o.reference, &o.key, o.force) {
@@ -3707,10 +3841,175 @@ fn read(
             "already have {} (sha256 matches); not downloading (--force to fetch again)",
             text.path
         );
+        if let Some(dir) = &o.out {
+            println!(
+                "--out {} was not used; recorded text is at {}",
+                dir.display(),
+                text.path
+            );
+        }
         println!("{}", serde_json::to_string(&text).expect("texts serialize"));
         return Ok(true);
     }
     read_from(http, config, o, pdftotext, out_dir, input, entry)
+}
+
+/// Reads a local PDF given via `--file`, copying it into the output directory
+/// and extracting its text through the same pipeline as a download.
+fn read_local_file(
+    config: &config::Config,
+    o: &ReadOptions,
+    pdftotext: &str,
+) -> Result<bool, String> {
+    let file = o.file.as_deref().expect("read_local_file requires --file");
+    let origin = match &o.origin {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("--origin must not be empty".to_owned());
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
+    let cwd = std::env::current_dir().map_err(|e| format!("current directory: {e}"))?;
+    let given = cwd.join(file);
+    if !given.is_file() {
+        std::fs::metadata(&given).map_err(|e| format!("{}: {e}", given.display()))?;
+        return Err(format!("{} is not a file", given.display()));
+    }
+    let bytes = std::fs::read(&given).map_err(|e| format!("{}: {e}", given.display()))?;
+    if !bytes.starts_with(b"%PDF-") {
+        return Err(format!(
+            "{}: not a PDF (missing %PDF- header)",
+            given.display()
+        ));
+    }
+    let (entry, records) = match &o.key {
+        Some(key) => {
+            let all = registry::load(&config.registry)?.ok_or_else(|| {
+                format!(
+                    "--key needs a registry; none at {}",
+                    config.display(&config.registry)
+                )
+            })?;
+            let r = all.iter().find(|r| &r.key == key).cloned().ok_or_else(|| {
+                format!(
+                    "{}: no entry with key {key}",
+                    config.display(&config.registry)
+                )
+            })?;
+            (Some(r), all)
+        }
+        None => {
+            let records = match registry::load(&config.registry) {
+                Ok(records) => records.unwrap_or_default(),
+                Err(e) => {
+                    eprintln!("papers: registry not checked for this paper: {e}");
+                    Vec::new()
+                }
+            };
+            (None, records)
+        }
+    };
+    let out_dir = match &o.out {
+        Some(dir) => config::normalize(&cwd.join(dir)),
+        None => default_text_dir(config, &records, entry.as_ref()),
+    };
+    if let Some(r) = &entry {
+        println!("{}", registered::Registered::new(config, r).block());
+    }
+    let is_docling_mode = o.extraction == Some(registry::Extraction::Docling);
+    let name = match &entry {
+        Some(r) => entry_file_name(config, r, &out_dir, is_docling_mode),
+        None => local_file_name(&given, &bytes),
+    };
+    let (extraction, manifest, out_text) = if is_docling_mode {
+        let version = docling::version(&config.docling).map_err(|e| {
+            format!(
+                "Docling extraction needs Docling ({e}); install uv, or set [papers] docling \
+                 to a command that runs Python with Docling"
+            )
+        })?;
+        println!("docling: {version}");
+        (
+            registry::Extraction::Docling,
+            out_dir.join(format!("{name}{}", docling::MANIFEST_SUFFIX)),
+            out_dir.join(format!("{name}{}", docling::TEXT_SUFFIX)),
+        )
+    } else {
+        let sidecar = out_dir.join(format!("{name}.json"));
+        let txt_file = out_dir.join(format!("{name}.txt"));
+        let mut recorded: Vec<registry::Text> = Vec::new();
+        if let Ok(json) = std::fs::read_to_string(&sidecar)
+            && let Ok(t) = serde_json::from_str::<registry::Text>(&json)
+        {
+            recorded.push(t);
+        }
+        recorded.extend(
+            entry
+                .iter()
+                .flat_map(|r| r.texts.clone())
+                .filter(|t| !is_docling(t)),
+        );
+        let txt_path = config.display(&txt_file);
+        let recorded_mode = recorded
+            .iter()
+            .filter(|t| t.path == txt_path)
+            .map(registry::Text::extraction)
+            .find(|m| m != &Ok(None))
+            .unwrap_or(Ok(None));
+        let extraction = match (o.extraction, recorded_mode) {
+            (Some(asked), _) => asked,
+            (None, Ok(mode)) => mode.unwrap_or(registry::Extraction::Plain),
+            (None, Err(value)) => {
+                return Err(format!(
+                    "{txt_path} was extracted in mode {value}, which this version of papers \
+                     does not know; pass --extraction plain or layout"
+                ));
+            }
+        };
+        if o.extraction.is_none() && extraction == registry::Extraction::Layout {
+            println!("extraction: layout, as recorded (--extraction plain to change)");
+        }
+        if extraction == registry::Extraction::Layout {
+            pdf::check_pdftotext(pdftotext).map_err(|e| {
+                format!(
+                    "layout extraction needs pdftotext from Poppler ({e}); install Poppler \
+                     or pass --extraction plain"
+                )
+            })?;
+        }
+        (extraction, sidecar, txt_file)
+    };
+    let target = Target {
+        config,
+        dir: out_dir,
+        name,
+        title: entry
+            .as_ref()
+            .and_then(|r| r.title.clone())
+            .unwrap_or_default(),
+        extraction,
+        pdftotext,
+        docling: &config.docling,
+    };
+    std::fs::create_dir_all(&target.dir).map_err(|e| format!("{}: {e}", target.dir.display()))?;
+    println!("file: {}", given.display());
+    if let Some(source) = &origin {
+        println!("source: {source}");
+    }
+    let pdf_path = target.dir.join(format!("{}.pdf", target.name));
+    if sha256_file(&pdf_path).as_deref() == Some(http::sha256_hex(&bytes).as_str()) {
+        println!("pdf: {} (unchanged)", pdf_path.display());
+    } else {
+        std::fs::write(&pdf_path, &bytes).map_err(|e| format!("{}: {e}", pdf_path.display()))?;
+        println!("pdf: {}", pdf_path.display());
+    }
+    match extract_pdf(&target, &bytes, origin, Some(finding::now()))? {
+        Saved::Text(t) => finish_text(config, o, entry.as_ref(), &manifest, &out_text, t, true),
+        Saved::PdfOnly => Ok(false),
+    }
 }
 
 /// True for a text recorded as Docling's Markdown, the entry's second text.
@@ -3750,7 +4049,7 @@ fn read_from(
             return Err(format!(
                 "no paper id in {input:?}: read takes an arXiv id or URL, a DOI, an SSRN \
                  abstract URL, an NBER paper URL, or the http(s) URL of an open PDF or \
-                 landing page"
+                 landing page (for a local PDF, pass --file <path>)"
             ));
         }
     };
@@ -4574,7 +4873,7 @@ fn try_candidates(
                 rejected.push(url.to_owned());
                 continue;
             }
-            return save_pdf(target, &reply.body, &reply.url).map(Some);
+            return save_pdf(target, &reply.body, pdf::stable_origin(url, &reply.url)).map(Some);
         }
         let html = reply.content_type.contains("html");
         let found: Vec<Candidate> = if matches!(candidate, Candidate::Landing(_)) && html {
@@ -4628,14 +4927,23 @@ fn save_pdf(target: &Target, body: &[u8], source: &str) -> Result<Saved, String>
     debug_assert!(!name.contains(['/', '\\']) && !name.starts_with('.'));
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let pdf_path = dir.join(format!("{name}.pdf"));
-    println!("source: {source}");
+    let origin = if pdf::is_signed_url(source) {
+        println!(
+            "warning: download URL looks signed and expiring; not recording it as origin \
+             (use `papers registry attach --origin <stable URL>` if needed)"
+        );
+        None
+    } else {
+        println!("source: {source}");
+        Some(source.to_owned())
+    };
     if sha256_file(&pdf_path).as_deref() == Some(http::sha256_hex(body).as_str()) {
         println!("pdf: {} (unchanged)", pdf_path.display());
     } else {
         std::fs::write(&pdf_path, body).map_err(|e| format!("{}: {e}", pdf_path.display()))?;
         println!("pdf: {}", pdf_path.display());
     }
-    extract_pdf(target, body, Some(source.to_owned()), Some(finding::now()))
+    extract_pdf(target, body, origin, Some(finding::now()))
 }
 
 /// Converts `<dir>/<name>.pdf`, whose bytes are `body`, with Docling into the
@@ -4674,6 +4982,7 @@ fn docling_text(
             "warning: the title does not appear in the extracted text; check this is the right paper"
         );
     }
+    warn_text_quality(body, &text);
     let mut saved = registry::Text {
         path: target.config.display(&md_path),
         sha256: http::sha256_hex(text.as_bytes()),
@@ -4687,6 +4996,18 @@ fn docling_text(
         .extra
         .insert("extractor".to_owned(), format!("docling {version}").into());
     Ok(Saved::Text(saved))
+}
+
+/// Prints extraction-quality warnings shared across every extraction mode:
+/// hidden OCR layers (`GlyphLessFont` or invisible text) and Unicode
+/// private-use code points.
+fn warn_text_quality(pdf_bytes: &[u8], text: &str) {
+    if let Some(layer) = pdf::detect_ocr_layer(pdf_bytes) {
+        println!("warning: {}", layer.warning());
+    }
+    if let Some(warning) = pdf::private_use_warning(text) {
+        println!("warning: {warning}");
+    }
 }
 
 /// Extracts the text of `<dir>/<name>.pdf`, whose bytes are `body`, into the
@@ -4725,12 +5046,14 @@ fn extract_pdf(
             text,
             extractor: "pdftotext -layout",
             note: None,
+            warning: None,
         }),
     };
     let pdf::Chosen {
         text,
         extractor,
         note,
+        warning,
     } = match chosen {
         Ok(chosen) => chosen,
         Err(e) => {
@@ -4748,11 +5071,15 @@ fn extract_pdf(
         "text: {} words, extracted by {extractor}",
         text::words(&text)
     );
+    if let Some(warning) = warning {
+        println!("warning: {warning}");
+    }
     if !pdf::has_title(&text, &target.title) {
         println!(
             "warning: the title does not appear in the extracted text; check this is the right paper"
         );
     }
+    warn_text_quality(body, &text);
     let mut saved = registry::Text {
         path: target.config.display(&txt_path),
         sha256: http::sha256_hex(text.as_bytes()),
@@ -5858,6 +6185,8 @@ mod tests {
         let out = dir.join("out");
         let options = |extraction| ReadOptions {
             reference: Some("https://arxiv.org/abs/2601.99901".into()),
+            file: None,
+            origin: None,
             key: None,
             out: Some(out.clone()),
             record: false,
@@ -5937,11 +6266,18 @@ mod tests {
         let endpoint = format!("{base}/api/query");
         let query = arxiv::build_query("funding rate", &[], None);
         let hint = arxiv::and_hint("funding rate", &[], None);
-        let (total, papers) = Client::at(&http, &endpoint)
+        let found = Client::at(&http, &endpoint)
             .search(&query, Sort::Submitted, 20)
             .unwrap();
+        assert!(!found.rate_limited_zero);
         server.join().unwrap();
-        let lines = result_lines(&query, total, papers.len(), hint.as_deref());
+        let lines = result_lines(
+            &query,
+            found.total,
+            found.papers.len(),
+            hint.as_deref(),
+            false,
+        );
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert_eq!(
             lines[0],
@@ -5949,7 +6285,62 @@ mod tests {
         );
         assert!(lines[1].contains("plain words are AND-ed"), "{}", lines[1]);
         // A search with results prints only its count.
-        assert_eq!(result_lines(&query, 3, 3, hint.as_deref()).len(), 1);
+        assert_eq!(result_lines(&query, 3, 3, hint.as_deref(), false).len(), 1);
+    }
+
+    #[test]
+    fn search_flags_zero_result_after_429_with_warning_exit_1_and_no_log() {
+        let (dir, config) = registered_project("search-429-zero");
+        let empty = || {
+            http::response(
+                "200 OK",
+                &["Content-Type: application/atom+xml"],
+                include_str!("../tests/fixtures/arxiv-empty.xml"),
+            )
+        };
+        let limited = || http::response("429 Too Many Requests", &["Retry-After: 0"], "");
+        let query = arxiv::build_query("funding rate", &[], None);
+        let hint = arxiv::and_hint("funding rate", &[], None);
+
+        // Both text and --json modes retry once, warn, skip logging, and exit 1.
+        for json in [false, true] {
+            let (base, server) = http::serve(vec![limited(), empty(), empty()]);
+            let http = Http::new().with_max_wait(std::time::Duration::from_secs(30));
+            let endpoint = format!("{base}/api/query");
+            let got = search(
+                &Client::at(&http, &endpoint),
+                &config,
+                ("funding rate", &query, hint.as_deref()),
+                Sort::Submitted,
+                20,
+                serde_json::json!({"arxiv_query": &query}),
+                Output {
+                    log: true,
+                    json,
+                    with_abstract: false,
+                },
+            );
+            assert_eq!(server.join().unwrap().len(), 3);
+            assert_eq!(got, Ok(false));
+            assert_eq!(exit_code(got), ExitCode::from(1));
+        }
+
+        // Suspect false-zero runs are not written to the search log.
+        assert!(!config.search_log.exists());
+
+        // Stderr lines replace the AND-hint with the rate-limit warning.
+        let lines = result_lines(&query, 0, 0, hint.as_deref(), true);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(
+            lines[0],
+            "papers: 0 results for all:funding AND all:rate (showing 0)"
+        );
+        assert!(
+            lines[1].contains("arXiv rate-limited this run; 0 results may be false, re-run later"),
+            "{}",
+            lines[1]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -6135,6 +6526,8 @@ mod tests {
             &config,
             &ReadOptions {
                 reference: Some(url),
+                file: None,
+                origin: None,
                 key: None,
                 out: Some(out.to_path_buf()),
                 record: false,
@@ -6363,6 +6756,8 @@ mod tests {
         let config = config::Config::load(None, &root).unwrap();
         let options = ReadOptions {
             reference: None,
+            file: None,
+            origin: None,
             key: Some("k".into()),
             out: None,
             record: false,
@@ -6465,6 +6860,8 @@ mod tests {
 
         let options = ReadOptions {
             reference: None,
+            file: None,
+            origin: None,
             key: Some("36".into()),
             out: None,
             record: false,
@@ -6550,6 +6947,8 @@ mod tests {
         let config = config::Config::load(None, root).unwrap();
         let options = ReadOptions {
             reference: None,
+            file: None,
+            origin: None,
             key: Some("k".into()),
             out: None,
             record: false,
@@ -6633,6 +7032,8 @@ mod tests {
         let config = config::Config::load(None, root).unwrap();
         let options = ReadOptions {
             reference,
+            file: None,
+            origin: None,
             key: Some("k".into()),
             out: None,
             record: true,
@@ -7374,6 +7775,8 @@ mod tests {
         let entry = registry::Reference::new("5".into());
         let options = ReadOptions {
             reference: None,
+            file: None,
+            origin: None,
             key: Some("5".into()),
             out: None,
             record: true,
@@ -7430,6 +7833,107 @@ mod tests {
         assert_eq!(recorded[0].texts[0].path, text.path);
         assert!(sidecar.exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `read --key k --record --extraction layout --force` on a text already
+    /// recorded as `plain` re-extracts in layout mode and updates both the
+    /// manifest and the registry to `layout`.
+    #[test]
+    fn read_record_extraction_layout_force_overrides_plain() {
+        use crate::http::response;
+        use registry::Extraction::{Layout, Plain};
+        let title = "Synthetic Extraction Override Paper";
+        let pdf = tiny_pdf(title);
+        let reply = || response("200 OK", &["Content-Type: application/pdf"], &pdf);
+        let (base, server) = http::serve(vec![reply(), reply()]);
+        let url = format!("{base}/paper.pdf");
+        let root = titled_project("extraction-override", title, &url, &[]);
+        let config = config::Config::load(None, &root).unwrap();
+        let prints = pdf::tests::fake_program("prints");
+
+        // 1. Initial plain read + record.
+        let plain_opts = ReadOptions {
+            reference: None,
+            file: None,
+            origin: None,
+            key: Some("k".into()),
+            out: None,
+            record: true,
+            force: false,
+            extraction: None,
+            browser: false,
+        };
+        assert_eq!(read(&Http::new(), &config, &plain_opts, &prints), Ok(true));
+        let texts = texts_of_k(&root);
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].extraction(), Ok(Some(Plain)));
+        assert_eq!(sidecar_of(&root).extraction(), Ok(Some(Plain)));
+
+        // 2. Explicit `--extraction layout --force` overrides the recorded plain mode.
+        let layout_opts = ReadOptions {
+            force: true,
+            extraction: Some(Layout),
+            ..plain_opts
+        };
+        assert_eq!(read(&Http::new(), &config, &layout_opts, &prints), Ok(true));
+        let heads = server.join().unwrap();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        let texts = texts_of_k(&root);
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].extraction(), Ok(Some(Layout)));
+        assert_eq!(sidecar_of(&root).extraction(), Ok(Some(Layout)));
+        let written = std::fs::read_to_string(root.join("sources/text/k.txt")).unwrap();
+        assert!(
+            written.starts_with("text of UTF-8 with -layout -enc "),
+            "{written}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `read --key k --record` of a URL that redirects to a signed/expiring URL
+    /// records the given pre-redirect URL, never the signed redirect target.
+    /// A direct signed URL (no clean URL given) is not recorded as origin.
+    #[test]
+    fn read_record_keeps_given_origin_on_signed_redirect() {
+        use crate::http::response;
+        let title = "Synthetic Signed Redirect Paper";
+        let pdf = tiny_pdf(title);
+        let signed_paths = [
+            "/storage/ikeda.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=60&X-Amz-Signature=deadbeef",
+            "/storage/nii.pdf?response-content-type=application%2Fpdf&X-Amz-Expires=60&X-Amz-Credential=abc&X-Amz-Signature=beef",
+            "/storage/exp.pdf?expires=1799999999&signature=deadbeef",
+        ];
+        let mut responses = Vec::new();
+        for path in &signed_paths {
+            let loc = format!("Location: {path}");
+            responses.push(response("302 Found", &[&loc], ""));
+            responses.push(response("200 OK", &["Content-Type: application/pdf"], &pdf));
+        }
+        // Plus one direct request to a signed URL without redirect.
+        responses.push(response("200 OK", &["Content-Type: application/pdf"], &pdf));
+        let (base, server) = http::serve(responses);
+
+        for (i, _) in signed_paths.iter().enumerate() {
+            let given = format!("{base}/record/1379/files/paper_{i}.pdf");
+            let root = titled_project(&format!("signed-redir-{i}"), title, &given, &[]);
+            assert_eq!(record_key(&root, None, false), Ok(true));
+            let texts = texts_of_k(&root);
+            assert_eq!(texts.len(), 1);
+            assert_eq!(texts[0].origin.as_deref(), Some(given.as_str()));
+            assert_eq!(sidecar_of(&root).origin.as_deref(), Some(given.as_str()));
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+
+        // Direct signed URL: origin is omitted rather than recording an expiring URL.
+        let direct_signed = format!("{base}/direct.pdf?X-Amz-Expires=60&X-Amz-Signature=abc");
+        let root = titled_project("signed-direct", title, &direct_signed, &[]);
+        assert_eq!(record_key(&root, None, false), Ok(true));
+        let texts = texts_of_k(&root);
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].origin, None);
+        assert_eq!(sidecar_of(&root).origin, None);
+        server.join().unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -7511,6 +8015,8 @@ mod tests {
             &config,
             &ReadOptions {
                 reference: Some(format!("  {url}\n")),
+                file: None,
+                origin: None,
                 key: None,
                 out: Some(dir.clone()),
                 record: false,
@@ -7840,6 +8346,53 @@ mod tests {
             }
         ));
         assert!(Cli::try_parse_from(["papers", "read", "x", "--extraction", "raw"]).is_err());
+        // Local PDF via --file (and --pdf alias) with optional --origin.
+        let cli = Cli::try_parse_from([
+            "papers",
+            "read",
+            "--file",
+            "/tmp/paper.pdf",
+            "--origin",
+            "https://example.org/paper.pdf",
+            "--key",
+            "7",
+            "--record",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Read {
+                reference: None,
+                file: Some(ref f),
+                origin: Some(ref o),
+                key: Some(ref k),
+                record: true,
+                ..
+            } if f == Path::new("/tmp/paper.pdf")
+                && o == "https://example.org/paper.pdf"
+                && k == "7"
+        ));
+        let cli = Cli::try_parse_from(["papers", "read", "--pdf", "local.pdf"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Read {
+                reference: None,
+                file: Some(ref f),
+                ..
+            } if f == Path::new("local.pdf")
+        ));
+        assert!(Cli::try_parse_from(["papers", "read", "2208.06046", "--file", "a.pdf"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "papers",
+                "read",
+                "--key",
+                "7",
+                "--origin",
+                "https://x.org/a.pdf"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -8131,6 +8684,8 @@ mod tests {
         let absent = pdf::tests::fake_program("absent");
         let opts = ReadOptions {
             reference: Some("osf.io/2dxu5".into()),
+            file: None,
+            origin: None,
             key: None,
             out: None,
             record: false,

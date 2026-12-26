@@ -1,12 +1,15 @@
 //! Downloaded PDFs (untrusted data): detection, text extraction, and PDF links
 //! on open-access landing pages.
 
+use std::collections::BTreeSet;
 use std::io::{ErrorKind, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use pdf_extract::{Dictionary, Document, Object, ObjectId, content::Content};
 
 use crate::http::{host, resolve};
 
@@ -203,6 +206,544 @@ pub fn has_title(text: &str, title: &str) -> bool {
     crate::text::key(text).contains(&crate::text::key(title))
 }
 
+/// Counts CJK letters (Han ideographs, kana, and Hangul) in `text`.
+pub fn cjk_count(text: &str) -> usize {
+    text.chars().filter(|&c| crate::text::is_cjk(c)).count()
+}
+
+/// Whether `c` is a Unicode private-use code point (General Category `Co`:
+/// BMP PUA `U+E000..=U+F8FF`, Supplementary PUA-A `U+F0000..=U+FFFFD`, or
+/// Supplementary PUA-B `U+100000..=U+10FFFD`).
+pub fn is_private_use(c: char) -> bool {
+    matches!(
+        c as u32,
+        0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+    )
+}
+
+/// Counts Unicode private-use code points in `text`: `(occurrences, distinct)`.
+pub fn private_use_counts(text: &str) -> (usize, usize) {
+    let mut total = 0usize;
+    let mut distinct = BTreeSet::new();
+    for c in text.chars() {
+        if is_private_use(c) {
+            total += 1;
+            distinct.insert(c);
+        }
+    }
+    (total, distinct.len())
+}
+
+/// Warning describing private-use code points in extracted text, if any.
+pub fn private_use_warning(text: &str) -> Option<String> {
+    let (total, distinct) = private_use_counts(text);
+    match total {
+        0 => None,
+        1 => Some(
+            "extracted text contains 1 private-use code point (unmapped font glyph)".to_owned(),
+        ),
+        _ if distinct < total => Some(format!(
+            "extracted text contains {total} private-use code points \
+             ({distinct} distinct; unmapped font glyphs)"
+        )),
+        _ => Some(format!(
+            "extracted text contains {total} private-use code points (unmapped font glyphs)"
+        )),
+    }
+}
+
+/// Kind of hidden OCR text layer detected in a PDF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OcrLayer {
+    /// A `GlyphLessFont` (Tesseract / OCRmyPDF / Archive.org / CADAL).
+    GlyphLessFont,
+    /// Text drawn predominantly with PDF text rendering mode 3 (`3 Tr`,
+    /// invisible text).
+    InvisibleText,
+}
+
+impl OcrLayer {
+    pub fn warning(self) -> &'static str {
+        match self {
+            OcrLayer::GlyphLessFont => {
+                "PDF has a GlyphLessFont (invisible-text) layer; \
+                 extracted text is OCR of unknown quality"
+            }
+            OcrLayer::InvisibleText => {
+                "PDF has an invisible-text layer; extracted text is OCR of unknown quality"
+            }
+        }
+    }
+}
+
+/// Maximum number of pages inspected for invisible text (`3 Tr`).
+const OCR_SAMPLE_PAGES: usize = 20;
+/// Maximum Form XObject nesting depth inspected for invisible text.
+const MAX_XOBJECT_DEPTH: usize = 4;
+/// Maximum recursion depth when checking inline objects for `GlyphLessFont`.
+const MAX_FONT_DICT_DEPTH: usize = 16;
+
+/// Detects whether a PDF carries a hidden OCR text layer, either via a
+/// `GlyphLessFont` font entry or via text predominantly rendered with PDF text
+/// rendering mode 3 (`3 Tr`, invisible text). Returns `None` for normal PDFs
+/// or unreadable bytes without failing extraction.
+pub fn detect_ocr_layer(bytes: &[u8]) -> Option<OcrLayer> {
+    let parsed = guarded(|| -> Result<Option<OcrLayer>, pdf_extract::Error> {
+        let mut doc = Document::load_mem(bytes)?;
+        if doc.is_encrypted() {
+            let _ = doc.decrypt("");
+        }
+        if doc
+            .objects
+            .values()
+            .any(|obj| obj_has_glyphless_font(&doc, obj, MAX_FONT_DICT_DEPTH))
+        {
+            return Ok(Some(OcrLayer::GlyphLessFont));
+        }
+        if has_invisible_text_layer(&doc) {
+            return Ok(Some(OcrLayer::InvisibleText));
+        }
+        Ok(None)
+    });
+    match parsed {
+        Ok(found) => found,
+        Err(_) => raw_has_glyphless_font(bytes).then_some(OcrLayer::GlyphLessFont),
+    }
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    haystack
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+/// Fallback check on raw PDF bytes when `lopdf` cannot parse a malformed PDF.
+fn raw_has_glyphless_font(bytes: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"glyphlessfont";
+    bytes
+        .windows(NEEDLE.len() + 1)
+        .any(|w| matches!(w[0], b'/' | b'+') && w[1..].eq_ignore_ascii_case(NEEDLE))
+}
+
+fn obj_has_glyphless_font(doc: &Document, obj: &Object, depth: usize) -> bool {
+    match obj {
+        Object::Dictionary(dict) => dict_has_glyphless_font(doc, dict, depth),
+        Object::Stream(stream) => dict_has_glyphless_font(doc, &stream.dict, depth),
+        Object::Array(items) if depth > 0 => items
+            .iter()
+            .any(|item| obj_has_glyphless_font(doc, item, depth - 1)),
+        _ => false,
+    }
+}
+
+fn dict_has_glyphless_font(doc: &Document, dict: &Dictionary, depth: usize) -> bool {
+    for key in [&b"BaseFont"[..], &b"FontName"[..]] {
+        if let Ok(val) = dict.get(key)
+            && let Ok((_, Object::Name(name))) = doc.dereference(val)
+            && contains_ascii_ci(name, b"glyphlessfont")
+        {
+            return true;
+        }
+    }
+    depth > 0
+        && dict
+            .iter()
+            .any(|(_, val)| obj_has_glyphless_font(doc, val, depth - 1))
+}
+
+#[derive(Default)]
+struct TextRenderCounts {
+    total: usize,
+    invisible: usize,
+}
+
+fn sample_page_ids(doc: &Document) -> Vec<ObjectId> {
+    let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
+    if pages.len() <= OCR_SAMPLE_PAGES {
+        return pages;
+    }
+    let mut picked = Vec::with_capacity(OCR_SAMPLE_PAGES);
+    // Always inspect the first 5 pages, then sample evenly across the rest so
+    // a visible cover sheet followed by scanned pages is still caught.
+    let head = 5;
+    picked.extend_from_slice(&pages[..head]);
+    let rest = &pages[head..];
+    let slots = OCR_SAMPLE_PAGES - head;
+    for i in 0..slots {
+        let idx = i * rest.len() / slots;
+        picked.push(rest[idx]);
+    }
+    picked
+}
+
+fn has_invisible_text_layer(doc: &Document) -> bool {
+    let mut total_units = 0usize;
+    let mut invisible_units = 0usize;
+    let mut pages_with_text = 0usize;
+    let mut invisible_pages = 0usize;
+
+    for page_id in sample_page_ids(doc) {
+        let Ok(content_bytes) = doc.get_page_content(page_id) else {
+            continue;
+        };
+        let Ok(content) = Content::decode(&content_bytes) else {
+            continue;
+        };
+        let resources = page_resource_dicts(doc, page_id);
+        let mut page_counts = TextRenderCounts::default();
+        let mut tr = 0i64;
+        count_content_ops(doc, &content, &resources, &mut tr, 0, &mut page_counts);
+        total_units += page_counts.total;
+        invisible_units += page_counts.invisible;
+        if page_counts.total > 0 {
+            pages_with_text += 1;
+            if page_counts.invisible * 5 >= page_counts.total * 4 {
+                invisible_pages += 1;
+            }
+        }
+    }
+
+    invisible_units > 0
+        && (invisible_units * 2 >= total_units
+            || (pages_with_text > 0 && invisible_pages * 2 >= pages_with_text))
+}
+
+fn page_resource_dicts(doc: &Document, page_id: ObjectId) -> Vec<&Dictionary> {
+    let mut dicts = Vec::new();
+    if let Ok((inline, ids)) = doc.get_page_resources(page_id) {
+        if let Some(d) = inline {
+            dicts.push(d);
+        }
+        for id in ids {
+            if let Ok(d) = doc.get_dictionary(id) {
+                dicts.push(d);
+            }
+        }
+    }
+    dicts
+}
+
+fn lookup_xobject<'a>(
+    doc: &'a Document,
+    resources: &[&'a Dictionary],
+    name: &[u8],
+) -> Option<&'a pdf_extract::Stream> {
+    for res in resources {
+        let Ok(xobj_entry) = res.get(b"XObject") else {
+            continue;
+        };
+        let Ok((_, Object::Dictionary(xobjs))) = doc.dereference(xobj_entry) else {
+            continue;
+        };
+        let Ok(target) = xobjs.get(name) else {
+            continue;
+        };
+        if let Ok((_, Object::Stream(stream))) = doc.dereference(target)
+            && matches!(stream.dict.get(b"Subtype"), Ok(Object::Name(s)) if s == b"Form")
+        {
+            return Some(stream);
+        }
+    }
+    None
+}
+
+fn count_content_ops<'a>(
+    doc: &'a Document,
+    content: &Content,
+    resources: &[&'a Dictionary],
+    tr: &mut i64,
+    depth: usize,
+    counts: &mut TextRenderCounts,
+) {
+    let mut stack: Vec<i64> = Vec::new();
+    for op in &content.operations {
+        match op.operator.as_str() {
+            "q" => {
+                if stack.len() < 64 {
+                    stack.push(*tr);
+                }
+            }
+            "Q" => {
+                if let Some(prev) = stack.pop() {
+                    *tr = prev;
+                }
+            }
+            "Tr" => {
+                if let Some(mode) = op.operands.first().and_then(pdf_int) {
+                    *tr = mode;
+                }
+            }
+            "Tj" | "'" | "\"" => {
+                let len: usize = op
+                    .operands
+                    .iter()
+                    .filter_map(|o| match o {
+                        Object::String(bytes, _) => Some(bytes.len()),
+                        _ => None,
+                    })
+                    .sum();
+                counts.total += len;
+                if *tr == 3 {
+                    counts.invisible += len;
+                }
+            }
+            "TJ" => {
+                let len: usize = op
+                    .operands
+                    .iter()
+                    .filter_map(|o| match o {
+                        Object::Array(items) => Some(
+                            items
+                                .iter()
+                                .filter_map(|item| match item {
+                                    Object::String(bytes, _) => Some(bytes.len()),
+                                    _ => None,
+                                })
+                                .sum::<usize>(),
+                        ),
+                        _ => None,
+                    })
+                    .sum();
+                counts.total += len;
+                if *tr == 3 {
+                    counts.invisible += len;
+                }
+            }
+            "Do" if depth < MAX_XOBJECT_DEPTH => {
+                if let Some(Object::Name(name)) = op.operands.first()
+                    && let Some(form) = lookup_xobject(doc, resources, name)
+                {
+                    let form_bytes = form
+                        .decompressed_content()
+                        .unwrap_or_else(|_| form.content.clone());
+                    if let Ok(form_content) = Content::decode(&form_bytes) {
+                        let mut form_resources: Vec<&Dictionary> = Vec::new();
+                        if let Ok(res_obj) = form.dict.get(b"Resources")
+                            && let Ok((_, Object::Dictionary(d))) = doc.dereference(res_obj)
+                        {
+                            form_resources.push(d);
+                        }
+                        form_resources.extend_from_slice(resources);
+                        let mut form_tr = *tr;
+                        count_content_ops(
+                            doc,
+                            &form_content,
+                            &form_resources,
+                            &mut form_tr,
+                            depth + 1,
+                            counts,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn pdf_int(obj: &Object) -> Option<i64> {
+    match obj {
+        Object::Integer(n) => Some(*n),
+        Object::Real(f) if (*f - f.round()).abs() < 1e-6 => Some(f.round() as i64),
+        _ => None,
+    }
+}
+
+/// Minimum extra CJK characters in `pdftotext` over `pdf-extract` to flag loss.
+const CJK_LOSS_MIN_CHARS: usize = 50;
+/// Minimum percentage increase (10%) in `pdftotext` over `pdf-extract` to flag loss.
+const CJK_LOSS_MIN_PERCENT: usize = 10;
+
+/// True when `reference` (`pdftotext`) has at least [`CJK_LOSS_MIN_CHARS`] and
+/// at least [`CJK_LOSS_MIN_PERCENT`]% more CJK characters than `extracted`.
+pub fn has_cjk_loss(extracted_cjk: usize, reference_cjk: usize) -> bool {
+    let lost = reference_cjk.saturating_sub(extracted_cjk);
+    lost >= CJK_LOSS_MIN_CHARS
+        && (lost as u128) * 100 >= (extracted_cjk as u128) * (CJK_LOSS_MIN_PERCENT as u128)
+}
+
+/// Counts empty bracket pairs (allowing only whitespace inside) that suggest
+/// CJK text was dropped: `(cjk_brackets, ascii_parens)`. ASCII `()` preceded by
+/// an ASCII identifier character (such as `foo()`) is ignored.
+fn empty_bracket_pairs(text: &str) -> (usize, usize) {
+    let mut cjk = 0usize;
+    let mut ascii = 0usize;
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let close = match chars[i] {
+            '（' => Some(('）', true)),
+            '「' => Some(('」', true)),
+            '『' => Some(('』', true)),
+            '《' => Some(('》', true)),
+            '〈' => Some(('〉', true)),
+            '【' => Some(('】', true)),
+            '〔' => Some(('〕', true)),
+            '(' => {
+                let ident_before =
+                    i > 0 && (chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_');
+                (!ident_before).then_some((')', false))
+            }
+            _ => None,
+        };
+        if let Some((expected, is_cjk_pair)) = close {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == expected {
+                if is_cjk_pair {
+                    cjk += 1;
+                } else {
+                    ascii += 1;
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    (cjk, ascii)
+}
+
+/// Fallback warning when `pdftotext` could not run to compare CJK counts, based
+/// on empty bracket pairs that commonly remain when CJK runs are dropped.
+fn empty_bracket_warning(text: &str, program: &str) -> Option<String> {
+    let (cjk, ascii) = empty_bracket_pairs(text);
+    if cjk >= 5 || ascii >= 10 {
+        Some(format!(
+            "plain extraction left {} empty bracket pairs (possible CJK character loss; \
+             {program} unavailable to compare); re-run with --extraction layout",
+            cjk + ascii
+        ))
+    } else {
+        None
+    }
+}
+
+/// Whether `url` is a short-lived signed or pre-authenticated download URL
+/// (S3 / S3-compatible `X-Amz-*`, Oracle Object Storage pre-authenticated
+/// requests `/p/<token>/n/.../b/.../o/...`, GCS `X-Goog-*`, Azure SAS,
+/// CloudFront, OSS/COS, or generic signed expiring query parameters).
+pub fn is_signed_url(url: &str) -> bool {
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let (before_query, query) = match without_fragment.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (without_fragment, None),
+    };
+    if is_oracle_par_path(before_query) {
+        return true;
+    }
+    let Some(query) = query else {
+        return false;
+    };
+    let mut has_expiry = false;
+    let mut has_sig = false;
+    let mut has_azure_sig = false;
+    let mut has_azure_se = false;
+    let mut has_azure_sv = false;
+    let mut has_azure_sp = false;
+    let mut has_policy = false;
+    for pair in query.split('&') {
+        let key = pair.split('=').next().unwrap_or_default().trim();
+        if key.is_empty() {
+            continue;
+        }
+        let k = key.to_ascii_lowercase();
+        if k.starts_with("x-amz-")
+            || k.starts_with("x-goog-")
+            || matches!(
+                k.as_str(),
+                "awsaccesskeyid"
+                    | "googleaccessid"
+                    | "key-pair-id"
+                    | "x-oss-signature"
+                    | "x-oss-expires"
+                    | "ossaccesskeyid"
+                    | "q-signature"
+                    | "q-sign-time"
+                    | "q-key-time"
+                    | "hdnts"
+                    | "hdnea"
+            )
+        {
+            return true;
+        }
+        match k.as_str() {
+            "expires" | "exp" | "expire" | "expiry" | "valid_until" | "validuntil" => {
+                has_expiry = true;
+            }
+            "signature" | "sig" | "token" | "hmac" | "auth" | "mac" | "accesskeyid" | "jwt" => {
+                has_sig = true;
+                if k == "sig" {
+                    has_azure_sig = true;
+                }
+            }
+            "policy" => has_policy = true,
+            "se" => has_azure_se = true,
+            "sv" => has_azure_sv = true,
+            "sp" => has_azure_sp = true,
+            _ => {}
+        }
+    }
+    (has_expiry && has_sig)
+        || (has_policy && has_sig)
+        || (has_azure_sig && (has_azure_se || (has_azure_sv && has_azure_sp)))
+}
+
+/// Oracle Cloud Object Storage pre-authenticated request (PAR) path:
+/// `https://objectstorage.<region>.oraclecloud.com/p/<token>/n/<ns>/b/<bucket>/o/<obj>`
+/// or `<ns>.objectstorage.<region>.oci.customer-oci.com/p/<token>/n/<ns>/b/<bucket>/o/<obj>`.
+fn is_oracle_par_path(url_without_query: &str) -> bool {
+    let Ok(h) = host(url_without_query) else {
+        return false;
+    };
+    if !(h.contains("objectstorage")
+        || h.ends_with(".oraclecloud.com")
+        || h.ends_with(".oci.customer-oci.com"))
+    {
+        return false;
+    }
+    let after_scheme = url_without_query
+        .split_once("://")
+        .map_or(url_without_query, |(_, rest)| rest);
+    let Some((_, path)) = after_scheme.split_once('/') else {
+        return false;
+    };
+    let mut segs = path.split('/');
+    matches!(
+        (
+            segs.next(),
+            segs.next(),
+            segs.next(),
+            segs.next(),
+            segs.next(),
+            segs.next(),
+            segs.next()
+        ),
+        (
+            Some("p"),
+            Some(tok),
+            Some("n"),
+            Some(ns),
+            Some("b"),
+            Some(bucket),
+            Some("o")
+        ) if !tok.is_empty() && !ns.is_empty() && !bucket.is_empty()
+    )
+}
+
+/// Returns the origin URL to record for a request to `given` that ended at
+/// `final_url`: keeps `given` when `final_url` is a signed/expiring redirect,
+/// otherwise uses `final_url`.
+pub fn stable_origin<'a>(given: &'a str, final_url: &'a str) -> &'a str {
+    if is_signed_url(final_url) {
+        given
+    } else {
+        final_url
+    }
+}
+
 /// The text chosen for a PDF.
 #[derive(Debug, PartialEq)]
 pub struct Chosen<'a> {
@@ -211,13 +752,17 @@ pub struct Chosen<'a> {
     pub extractor: &'a str,
     /// Why `program` ran and what came of it; `None` when it did not run.
     pub note: Option<String>,
+    /// Extraction quality warning to show the user, if any.
+    pub warning: Option<String>,
 }
 
 /// Chooses the text to save for the PDF at `path`, given pdf-extract's result
-/// `extracted`. Runs `program` (`pdftotext`) when pdf-extract failed, or when
-/// its text lacks `title`: garbled text, such as glyphs from a font without a
-/// Unicode map, fails that check. In the second case pdftotext's text is kept
-/// only when it contains the title. Errs with both reasons when neither
+/// `extracted`. Runs `program` (`pdftotext`) when pdf-extract failed, when its
+/// text lacks `title`, or to check for silent CJK character loss against the
+/// PDF's text layer. When `pdftotext` recovers at least 10% and 50 more CJK
+/// characters than pdf-extract, falls back to `pdftotext` (unless pdf-extract
+/// held a title that `pdftotext` lacks) and returns a warning naming the loss
+/// and suggesting `--extraction layout`. Errs with both reasons when neither
 /// extractor gives text.
 pub fn choose_text<'a>(
     extracted: Result<String, String>,
@@ -228,34 +773,108 @@ pub fn choose_text<'a>(
     max_output: u64,
 ) -> Result<Chosen<'a>, String> {
     let run = || pdftotext(program, path, false, timeout, max_output);
+    let cjk_fallback_warning = |plain_cjk: usize, other_cjk: usize| {
+        let lost = other_cjk - plain_cjk;
+        format!(
+            "pdf-extract dropped {lost} of {other_cjk} CJK characters ({plain_cjk} kept); \
+             used {program} instead (re-run with --extraction layout to preserve layout)"
+        )
+    };
     match extracted {
-        Ok(text) if has_title(&text, title) => Ok(Chosen {
-            text,
-            extractor: "pdf-extract",
-            note: None,
-        }),
+        Ok(text) if has_title(&text, title) => match run() {
+            Ok(other) => {
+                let plain_cjk = cjk_count(&text);
+                let other_cjk = cjk_count(&other);
+                if has_cjk_loss(plain_cjk, other_cjk) {
+                    let lost = other_cjk - plain_cjk;
+                    if has_title(&other, title) {
+                        Ok(Chosen {
+                            text: other,
+                            extractor: program,
+                            note: Some(format!(
+                                "pdf-extract dropped {lost} of {other_cjk} CJK characters; used {program}"
+                            )),
+                            warning: Some(cjk_fallback_warning(plain_cjk, other_cjk)),
+                        })
+                    } else {
+                        Ok(Chosen {
+                            text,
+                            extractor: "pdf-extract",
+                            note: None,
+                            warning: Some(format!(
+                                "plain extraction dropped {lost} of {other_cjk} CJK characters \
+                                 ({plain_cjk} kept vs {other_cjk} in {program}); re-run with --extraction layout"
+                            )),
+                        })
+                    }
+                } else {
+                    Ok(Chosen {
+                        text,
+                        extractor: "pdf-extract",
+                        note: None,
+                        warning: None,
+                    })
+                }
+            }
+            Err(_) => {
+                let warning = empty_bracket_warning(&text, program);
+                Ok(Chosen {
+                    text,
+                    extractor: "pdf-extract",
+                    note: None,
+                    warning,
+                })
+            }
+        },
         Ok(text) => {
-            let (text, extractor, note) = match run() {
-                Ok(other) if has_title(&other, title) => (
-                    other,
-                    program,
-                    format!("pdf-extract's text lacks the title; used {program}"),
-                ),
-                Ok(_) => (
-                    text,
-                    "pdf-extract",
-                    format!("pdf-extract's text lacks the title, and so does {program}'s"),
-                ),
-                Err(e) => (
-                    text,
-                    "pdf-extract",
-                    format!("pdf-extract's text lacks the title; {e}"),
-                ),
+            let (text, extractor, note, warning) = match run() {
+                Ok(other) => {
+                    let plain_cjk = cjk_count(&text);
+                    let other_cjk = cjk_count(&other);
+                    let cjk_lost = has_cjk_loss(plain_cjk, other_cjk);
+                    if has_title(&other, title) {
+                        let warning = cjk_lost.then(|| cjk_fallback_warning(plain_cjk, other_cjk));
+                        (
+                            other,
+                            program,
+                            format!("pdf-extract's text lacks the title; used {program}"),
+                            warning,
+                        )
+                    } else if cjk_lost {
+                        let lost = other_cjk - plain_cjk;
+                        (
+                            other,
+                            program,
+                            format!(
+                                "pdf-extract's text lacks the title, and so does {program}'s, \
+                                 but pdf-extract dropped {lost} of {other_cjk} CJK characters; used {program}"
+                            ),
+                            Some(cjk_fallback_warning(plain_cjk, other_cjk)),
+                        )
+                    } else {
+                        (
+                            text,
+                            "pdf-extract",
+                            format!("pdf-extract's text lacks the title, and so does {program}'s"),
+                            None,
+                        )
+                    }
+                }
+                Err(e) => {
+                    let warning = empty_bracket_warning(&text, program);
+                    (
+                        text,
+                        "pdf-extract",
+                        format!("pdf-extract's text lacks the title; {e}"),
+                        warning,
+                    )
+                }
             };
             Ok(Chosen {
                 text,
                 extractor,
                 note: Some(note),
+                warning,
             })
         }
         Err(e) => match run() {
@@ -265,6 +884,7 @@ pub fn choose_text<'a>(
                 note: Some(format!(
                     "pdf-extract could not read it ({e}); used {program}"
                 )),
+                warning: None,
             }),
             Err(fallback) => Err(format!("{e}; {fallback}")),
         },
@@ -689,7 +1309,7 @@ pub(crate) mod tests {
     /// Shell scripts standing in for `pdftotext`, by name. All are written
     /// before any runs: on Linux, writing one while another test spawns a
     /// process can fail the spawn with "text file busy".
-    const FAKE_PROGRAMS: [(&str, &str); 8] = [
+    const FAKE_PROGRAMS: [(&str, &str); 11] = [
         // Echoes its arguments, so the call's arguments are checked too.
         ("prints", r#"echo "text of $3 with $1 $2 $4""#),
         (
@@ -705,6 +1325,21 @@ pub(crate) mod tests {
         (
             "controls",
             r"printf 'which\000which there\033\000\r\n\tcol\fpage two\n'",
+        ),
+        // Titled output with 60 CJK characters (more than 50).
+        (
+            "cjk_titled",
+            "printf 'On Readable Titles: A Study\\n'; i=0; while [ $i -lt 15 ]; do printf '禮記論語'; i=$((i+1)); done; printf '\\n'",
+        ),
+        // Untitled output with 60 CJK characters.
+        (
+            "cjk_notitle",
+            "i=0; while [ $i -lt 15 ]; do printf '禮記論語'; i=$((i+1)); done; printf '\\n'",
+        ),
+        // Ding & Zhao 2024 shape: title plus 3,033 CJK characters.
+        (
+            "cjk_ding_zhao",
+            "printf 'On Readable Titles: A Study\\nLiji 禮記, Lunyu 論語\\n'; i=0; while [ $i -lt 757 ]; do printf '禮記論語'; i=$((i+1)); done; printf '道\\n'",
         ),
     ];
 
@@ -1139,5 +1774,312 @@ pub(crate) mod tests {
                 cited: true,
             }]
         );
+    }
+
+    #[test]
+    fn cjk_count_and_loss_thresholds() {
+        // Unified Ideographs, Ext A, Compatibility, Ext B, Kana, Hangul.
+        assert_eq!(cjk_count("Liji 禮記, Lunyu 論語"), 4);
+        assert_eq!(cjk_count("\u{3400}\u{F900}\u{20000}かなカタ한글"), 9);
+        assert_eq!(cjk_count("Plain English 123 ()"), 0);
+
+        // Ding & Zhao 2024: 1,492 in pdf-extract vs 3,033 in pdftotext.
+        assert!(has_cjk_loss(1492, 3033));
+        // Exact boundary: >= 50 and >= 10% more.
+        assert!(has_cjk_loss(0, 50));
+        assert!(!has_cjk_loss(0, 49));
+        assert!(has_cjk_loss(1000, 1100));
+        assert!(!has_cjk_loss(1000, 1099));
+        assert!(!has_cjk_loss(3000, 3000));
+        assert!(!has_cjk_loss(3000, 2900));
+    }
+
+    #[test]
+    fn choose_text_detects_cjk_loss_warns_and_falls_back() {
+        // 1. Ding & Zhao 2024 shape: title present in both, 1,492 vs 3,033 CJK chars.
+        let ding_zhao = fake_program("cjk_ding_zhao");
+        let plain_1492 = format!(
+            "On Readable Titles: A Study\n{}",
+            "禮記論語".repeat(373) // 1,492 CJK chars
+        );
+        assert_eq!(cjk_count(&plain_1492), 1492);
+        let chosen = choose(Ok(&plain_1492), &ding_zhao, Duration::from_secs(10)).unwrap();
+        assert_eq!(chosen.extractor, ding_zhao);
+        assert_eq!(cjk_count(&chosen.text), 3033);
+        let warning = chosen.warning.expect("must warn on CJK loss");
+        assert!(warning.contains("1541"), "{warning}");
+        assert!(warning.contains("3033"), "{warning}");
+        assert!(warning.contains("--extraction layout"), "{warning}");
+
+        // 2. Chinese PDF where pdf-extract dropped all CJK and kept the English title.
+        let cjk_titled = fake_program("cjk_titled");
+        let chosen = choose(
+            Ok("On Readable Titles: A Study\n, Liji (), Lunyu (),"),
+            &cjk_titled,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(chosen.extractor, cjk_titled);
+        assert_eq!(cjk_count(&chosen.text), 60);
+        let warning = chosen.warning.expect("must warn on CJK loss");
+        assert!(warning.contains("60"), "{warning}");
+        assert!(warning.contains("--extraction layout"), "{warning}");
+
+        // 3. pdftotext has the CJK characters but lacks the title that pdf-extract had:
+        //    keeps pdf-extract's text and still warns with --extraction layout.
+        let cjk_notitle = fake_program("cjk_notitle");
+        let chosen = choose(
+            Ok("On Readable Titles: A Study\nonly ASCII"),
+            &cjk_notitle,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(chosen.extractor, "pdf-extract");
+        let warning = chosen.warning.expect("must warn even without fallback");
+        assert!(warning.contains("60"), "{warning}");
+        assert!(warning.contains("--extraction layout"), "{warning}");
+
+        // 4. Neither extractor has the title (e.g. English registry title on a Chinese PDF),
+        //    yet pdftotext recovers dropped CJK characters.
+        let chosen = choose(Ok("empty () ()"), &cjk_notitle, Duration::from_secs(10)).unwrap();
+        assert_eq!(chosen.extractor, cjk_notitle);
+        assert_eq!(cjk_count(&chosen.text), 60);
+        let warning = chosen.warning.expect("must warn on CJK loss");
+        assert!(warning.contains("--extraction layout"), "{warning}");
+
+        // 5. Healthy CJK text (no loss): keeps pdf-extract with no warning.
+        let healthy = format!("On Readable Titles: A Study\n{}", "禮記論語".repeat(15));
+        let chosen = choose(Ok(&healthy), &cjk_titled, Duration::from_secs(10)).unwrap();
+        assert_eq!(chosen.extractor, "pdf-extract");
+        assert_eq!(chosen.note, None);
+        assert_eq!(chosen.warning, None);
+
+        // 6. When pdftotext is absent, empty bracket pairs still trigger a warning,
+        //    while ordinary code function calls like foo() do not.
+        let absent = fake_program("absent");
+        let stripped = format!("On Readable Titles: A Study\n{}", "see （） ".repeat(5));
+        let chosen = choose(Ok(&stripped), &absent, Duration::from_secs(10)).unwrap();
+        let warning = chosen.warning.expect("empty CJK brackets must warn");
+        assert!(warning.contains("CJK"), "{warning}");
+        assert!(warning.contains("--extraction layout"), "{warning}");
+
+        let code = format!(
+            "On Readable Titles: A Study\n{}",
+            "call foo() and bar() ".repeat(10)
+        );
+        let chosen = choose(Ok(&code), &absent, Duration::from_secs(10)).unwrap();
+        assert_eq!(chosen.warning, None);
+    }
+
+    #[test]
+    fn detects_signed_and_expiring_urls_and_keeps_given_origin() {
+        let signed = [
+            // S3 SigV4
+            "https://s3.ap-northeast-1.amazonaws.com/bucket/ikeda.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=60&X-Amz-Signature=deadbeef",
+            // Oracle S3-compatible (actual ksu.repo.nii.ac.jp redirect shape)
+            "https://nrjjxl1nnwb4.compat.objectstorage.ap-tokyo-1.oraclecloud.com/contents/ksu_repo_nii_ac_jp/16/e0/data?response-content-type=application%2Fpdf&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=abc&X-Amz-Date=20261226T180259Z&X-Amz-Expires=60&X-Amz-SignedHeaders=host&X-Amz-Signature=deadbeef",
+            // Oracle native Pre-Authenticated Request (PAR)
+            "https://objectstorage.ap-tokyo-1.oraclecloud.com/p/secretPARtoken123/n/myns/b/mybucket/o/AHSUSK_HS_46_29.pdf",
+            "https://myns.objectstorage.us-ashburn-1.oci.customer-oci.com/p/secretPARtoken123/n/myns/b/mybucket/o/paper.pdf?download=1",
+            // S3 SigV2
+            "https://bucket.s3.amazonaws.com/paper.pdf?AWSAccessKeyId=AKIAIOSFODNN7EXAMPLE&Expires=1799999999&Signature=abc",
+            // Google Cloud Storage SigV4 and SigV2
+            "https://storage.googleapis.com/bucket/paper.pdf?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Expires=300&X-Goog-Signature=abc",
+            "https://storage.googleapis.com/bucket/paper.pdf?GoogleAccessId=svc@proj.iam.gserviceaccount.com&Expires=1799999999&Signature=abc",
+            // Azure Blob SAS
+            "https://acct.blob.core.windows.net/papers/a.pdf?sv=2022-11-02&se=2026-12-27T00:00:00Z&sr=b&sp=r&sig=abc",
+            // CloudFront
+            "https://d111111abcdef8.cloudfront.net/paper.pdf?Expires=1799999999&Signature=abc&Key-Pair-Id=APKA",
+            // Alibaba OSS / Tencent COS / Akamai
+            "https://b.oss-cn-hangzhou.aliyuncs.com/a.pdf?OSSAccessKeyId=abc&Expires=1799999999&Signature=xyz",
+            "https://b.cos.ap-tokyo.myqcloud.com/a.pdf?q-sign-algorithm=sha1&q-signature=abc&q-key-time=1;2",
+            "https://cdn.example.org/a.pdf?hdnts=exp=1799999999~hmac=abc",
+            // Generic expiring signed query params
+            "https://cdn.example.org/paper.pdf?expires=1799999999&signature=deadbeef",
+            "https://cdn.example.org/paper.pdf?exp=1799999999&token=deadbeef",
+        ];
+        let given = "https://ksu.repo.nii.ac.jp/record/1379/files/AHSUSK_HS_46_29.pdf";
+        for url in signed {
+            assert!(is_signed_url(url), "expected signed: {url}");
+            assert_eq!(stable_origin(given, url), given, "{url}");
+        }
+
+        let clean = [
+            "https://ksu.repo.nii.ac.jp/record/1379/files/AHSUSK_HS_46_29.pdf",
+            "https://arxiv.org/pdf/2401.12345",
+            "https://files.osf.io/v1/resources/2dxu5/providers/osfstorage/12345",
+            "https://journals.uni-lj.si/as/article/download/14873/15279?inline=1",
+            "https://objectstorage.ap-tokyo-1.oraclecloud.com/n/myns/b/public/o/paper.pdf",
+            "https://example.org/paper.pdf?exp=1&version=2",
+            "https://example.org/paper.pdf?token=public",
+        ];
+        for url in clean {
+            assert!(!is_signed_url(url), "expected clean: {url}");
+            assert_eq!(stable_origin(given, url), url, "{url}");
+        }
+    }
+
+    fn build_pdf(objs: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offs = Vec::new();
+        for obj in objs {
+            offs.push(out.len());
+            out.extend_from_slice(obj);
+        }
+        let xref = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes(),
+        );
+        for off in offs {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer << /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objs.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    fn single_page_pdf(font_obj: &[u8], stream: &str) -> Vec<u8> {
+        let objs = [
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n".to_vec(),
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n".to_vec(),
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n".to_vec(),
+            format!(
+                "4 0 obj << /Length {} >> stream\n{stream}\nendstream endobj\n",
+                stream.len()
+            )
+            .into_bytes(),
+            font_obj.to_vec(),
+        ];
+        build_pdf(&objs)
+    }
+
+    #[test]
+    fn detects_glyphless_font_and_invisible_text_ocr_layers() {
+        // Normal visible Helvetica PDF: no OCR layer.
+        let normal = single_page_pdf(
+            b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+            "BT /F1 12 Tf 72 720 Td (Normal born-digital paper text) Tj ET",
+        );
+        assert_eq!(detect_ocr_layer(&normal), None);
+
+        // Tesseract / Archive.org / CADAL GlyphLessFont.
+        let glyphless = single_page_pdf(
+            b"5 0 obj << /Type /Font /Subtype /Type0 /BaseFont /GlyphLessFont >> endobj\n",
+            "BT /F1 12 Tf 72 720 Td (OCR text) Tj ET",
+        );
+        assert_eq!(detect_ocr_layer(&glyphless), Some(OcrLayer::GlyphLessFont));
+        assert!(
+            OcrLayer::GlyphLessFont
+                .warning()
+                .contains("OCR of unknown quality")
+        );
+
+        // Subset-prefixed GlyphLessFont in a FontDescriptor.
+        let subset_glyphless = single_page_pdf(
+            b"5 0 obj << /Type /FontDescriptor /FontName /ABCDEF+GlyphLessFont >> endobj\n",
+            "BT /F1 12 Tf 72 720 Td (OCR text) Tj ET",
+        );
+        assert_eq!(
+            detect_ocr_layer(&subset_glyphless),
+            Some(OcrLayer::GlyphLessFont)
+        );
+
+        // Inline font dictionary (not an indirect object).
+        let inline_glyphless = build_pdf(&[
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n".to_vec(),
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n".to_vec(),
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /GlyphLessFont >> >> >> >> endobj\n".to_vec(),
+            b"4 0 obj << /Length 36 >> stream\nBT /F1 12 Tf 72 720 Td (OCR) Tj ET\nendstream endobj\n".to_vec(),
+        ]);
+        assert_eq!(
+            detect_ocr_layer(&inline_glyphless),
+            Some(OcrLayer::GlyphLessFont)
+        );
+
+        // Invisible text rendering mode (3 Tr) with a standard font (ABBYY / Acrobat OCR).
+        let invisible = single_page_pdf(
+            b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+            "BT /F1 12 Tf 3 Tr 72 720 Td [(Scanned ) -10 (OCR layer)] TJ ET",
+        );
+        assert_eq!(detect_ocr_layer(&invisible), Some(OcrLayer::InvisibleText));
+        assert!(
+            OcrLayer::InvisibleText
+                .warning()
+                .contains("OCR of unknown quality")
+        );
+
+        // Invisible text inside a Form XObject invoked via Do.
+        let form_stream = "BT /F1 12 Tf 3 Tr 72 720 Td (Hidden OCR in Form) Tj ET";
+        let form_pdf = build_pdf(&[
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n".to_vec(),
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n".to_vec(),
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /XObject << /Fm1 5 0 R >> >> >> endobj\n".to_vec(),
+            b"4 0 obj << /Length 12 >> stream\nq /Fm1 Do Q\nendstream endobj\n".to_vec(),
+            format!(
+                "5 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F1 6 0 R >> >> /Length {} >> stream\n{form_stream}\nendstream endobj\n",
+                form_stream.len()
+            )
+            .into_bytes(),
+            b"6 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n".to_vec(),
+        ]);
+        assert_eq!(detect_ocr_layer(&form_pdf), Some(OcrLayer::InvisibleText));
+
+        // Born-digital PDF with a tiny invisible watermark (q 3 Tr ... Q): must NOT warn.
+        let watermark = single_page_pdf(
+            b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+            "q BT /F1 10 Tf 3 Tr (wm) Tj ET Q BT /F1 12 Tf 72 720 Td (This is a normal born-digital paper with plenty of visible text.) Tj ET",
+        );
+        assert_eq!(detect_ocr_layer(&watermark), None);
+
+        // Malformed PDF bytes carrying /GlyphLessFont still fall back cleanly.
+        assert_eq!(
+            detect_ocr_layer(b"%PDF-1.4\n/BaseFont /GlyphLessFont\nnot a valid xref"),
+            Some(OcrLayer::GlyphLessFont)
+        );
+        assert_eq!(detect_ocr_layer(b"not a pdf"), None);
+    }
+
+    #[test]
+    fn counts_and_warns_on_private_use_code_points() {
+        assert_eq!(private_use_counts("plain text 禮記論語"), (0, 0));
+        assert_eq!(private_use_warning("plain text 禮記論語"), None);
+
+        // Exact boundaries of BMP PUA, PUA-A, PUA-B; noncharacters and neighbors excluded.
+        assert!(!is_private_use('\u{D7FF}'));
+        assert!(is_private_use('\u{E000}'));
+        assert!(is_private_use('\u{F8FF}'));
+        assert!(!is_private_use('\u{F900}'));
+        assert!(!is_private_use('\u{EFFFF}'));
+        assert!(is_private_use('\u{F0000}'));
+        assert!(is_private_use('\u{FFFFD}'));
+        assert!(!is_private_use('\u{FFFFE}'));
+        assert!(is_private_use('\u{100000}'));
+        assert!(is_private_use('\u{10FFFD}'));
+        assert!(!is_private_use('\u{10FFFE}'));
+
+        // Singular.
+        let one = private_use_warning("before \u{E001} after").unwrap();
+        assert!(one.contains("1 private-use code point"), "{one}");
+
+        // 林宏佳 2015 shape: 12 occurrences of 5 distinct BMP PUA characters.
+        let sample = "\u{E001}\u{E002}\u{E003}\u{E004}\u{E005}\
+                      \u{E001}\u{E002}\u{E003}\u{E004}\u{E005}\
+                      \u{E001}\u{E002} normal text";
+        assert_eq!(private_use_counts(sample), (12, 5));
+        let warn = private_use_warning(sample).unwrap();
+        assert!(warn.contains("12 private-use code points"), "{warn}");
+        assert!(warn.contains("5 distinct"), "{warn}");
+
+        // Supplementary planes counted too.
+        let supp = "a \u{F0000} b \u{10FFFD}";
+        assert_eq!(private_use_counts(supp), (2, 2));
+        let warn = private_use_warning(supp).unwrap();
+        assert!(warn.contains("2 private-use code points"), "{warn}");
+        assert!(!warn.contains("distinct"), "{warn}");
     }
 }
