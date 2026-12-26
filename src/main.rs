@@ -4597,7 +4597,7 @@ fn try_candidates(
                 rejected.push(url.to_owned());
                 continue;
             }
-            return save_pdf(target, &reply.body, &reply.url).map(Some);
+            return save_pdf(target, &reply.body, pdf::stable_origin(url, &reply.url)).map(Some);
         }
         let html = reply.content_type.contains("html");
         let found: Vec<Candidate> = if matches!(candidate, Candidate::Landing(_)) && html {
@@ -4651,14 +4651,23 @@ fn save_pdf(target: &Target, body: &[u8], source: &str) -> Result<Saved, String>
     debug_assert!(!name.contains(['/', '\\']) && !name.starts_with('.'));
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let pdf_path = dir.join(format!("{name}.pdf"));
-    println!("source: {source}");
+    let origin = if pdf::is_signed_url(source) {
+        println!(
+            "warning: download URL looks signed and expiring; not recording it as origin \
+             (use `papers registry attach --origin <stable URL>` if needed)"
+        );
+        None
+    } else {
+        println!("source: {source}");
+        Some(source.to_owned())
+    };
     if sha256_file(&pdf_path).as_deref() == Some(http::sha256_hex(body).as_str()) {
         println!("pdf: {} (unchanged)", pdf_path.display());
     } else {
         std::fs::write(&pdf_path, body).map_err(|e| format!("{}: {e}", pdf_path.display()))?;
         println!("pdf: {}", pdf_path.display());
     }
-    extract_pdf(target, body, Some(source.to_owned()), Some(finding::now()))
+    extract_pdf(target, body, origin, Some(finding::now()))
 }
 
 /// Converts `<dir>/<name>.pdf`, whose bytes are `body`, with Docling into the
@@ -4748,12 +4757,14 @@ fn extract_pdf(
             text,
             extractor: "pdftotext -layout",
             note: None,
+            warning: None,
         }),
     };
     let pdf::Chosen {
         text,
         extractor,
         note,
+        warning,
     } = match chosen {
         Ok(chosen) => chosen,
         Err(e) => {
@@ -4771,6 +4782,9 @@ fn extract_pdf(
         "text: {} words, extracted by {extractor}",
         text::words(&text)
     );
+    if let Some(warning) = warning {
+        println!("warning: {warning}");
+    }
     if !pdf::has_title(&text, &target.title) {
         println!(
             "warning: the title does not appear in the extracted text; check this is the right paper"
@@ -7453,6 +7467,105 @@ mod tests {
         assert_eq!(recorded[0].texts[0].path, text.path);
         assert!(sidecar.exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `read --key k --record --extraction layout --force` on a text already
+    /// recorded as `plain` re-extracts in layout mode and updates both the
+    /// manifest and the registry to `layout`.
+    #[test]
+    fn read_record_extraction_layout_force_overrides_plain() {
+        use crate::http::response;
+        use registry::Extraction::{Layout, Plain};
+        let title = "Synthetic Extraction Override Paper";
+        let pdf = tiny_pdf(title);
+        let reply = || response("200 OK", &["Content-Type: application/pdf"], &pdf);
+        let (base, server) = http::serve(vec![reply(), reply()]);
+        let url = format!("{base}/paper.pdf");
+        let root = titled_project("extraction-override", title, &url, &[]);
+        let config = config::Config::load(None, &root).unwrap();
+        let prints = pdf::tests::fake_program("prints");
+
+        // 1. Initial plain read + record.
+        let plain_opts = ReadOptions {
+            reference: None,
+            key: Some("k".into()),
+            out: None,
+            record: true,
+            force: false,
+            extraction: None,
+            browser: false,
+        };
+        assert_eq!(read(&Http::new(), &config, &plain_opts, &prints), Ok(true));
+        let texts = texts_of_k(&root);
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].extraction(), Ok(Some(Plain)));
+        assert_eq!(sidecar_of(&root).extraction(), Ok(Some(Plain)));
+
+        // 2. Explicit `--extraction layout --force` overrides the recorded plain mode.
+        let layout_opts = ReadOptions {
+            force: true,
+            extraction: Some(Layout),
+            ..plain_opts
+        };
+        assert_eq!(read(&Http::new(), &config, &layout_opts, &prints), Ok(true));
+        let heads = server.join().unwrap();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        let texts = texts_of_k(&root);
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].extraction(), Ok(Some(Layout)));
+        assert_eq!(sidecar_of(&root).extraction(), Ok(Some(Layout)));
+        let written = std::fs::read_to_string(root.join("sources/text/k.txt")).unwrap();
+        assert!(
+            written.starts_with("text of UTF-8 with -layout -enc "),
+            "{written}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `read --key k --record` of a URL that redirects to a signed/expiring URL
+    /// records the given pre-redirect URL, never the signed redirect target.
+    /// A direct signed URL (no clean URL given) is not recorded as origin.
+    #[test]
+    fn read_record_keeps_given_origin_on_signed_redirect() {
+        use crate::http::response;
+        let title = "Synthetic Signed Redirect Paper";
+        let pdf = tiny_pdf(title);
+        let signed_paths = [
+            "/storage/ikeda.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=60&X-Amz-Signature=deadbeef",
+            "/storage/nii.pdf?response-content-type=application%2Fpdf&X-Amz-Expires=60&X-Amz-Credential=abc&X-Amz-Signature=beef",
+            "/storage/exp.pdf?expires=1799999999&signature=deadbeef",
+        ];
+        let mut responses = Vec::new();
+        for path in &signed_paths {
+            let loc = format!("Location: {path}");
+            responses.push(response("302 Found", &[&loc], ""));
+            responses.push(response("200 OK", &["Content-Type: application/pdf"], &pdf));
+        }
+        // Plus one direct request to a signed URL without redirect.
+        responses.push(response("200 OK", &["Content-Type: application/pdf"], &pdf));
+        let (base, server) = http::serve(responses);
+
+        for (i, _) in signed_paths.iter().enumerate() {
+            let given = format!("{base}/record/1379/files/paper_{i}.pdf");
+            let root = titled_project(&format!("signed-redir-{i}"), title, &given, &[]);
+            assert_eq!(record_key(&root, None, false), Ok(true));
+            let texts = texts_of_k(&root);
+            assert_eq!(texts.len(), 1);
+            assert_eq!(texts[0].origin.as_deref(), Some(given.as_str()));
+            assert_eq!(sidecar_of(&root).origin.as_deref(), Some(given.as_str()));
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+
+        // Direct signed URL: origin is omitted rather than recording an expiring URL.
+        let direct_signed = format!("{base}/direct.pdf?X-Amz-Expires=60&X-Amz-Signature=abc");
+        let root = titled_project("signed-direct", title, &direct_signed, &[]);
+        assert_eq!(record_key(&root, None, false), Ok(true));
+        let texts = texts_of_k(&root);
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].origin, None);
+        assert_eq!(sidecar_of(&root).origin, None);
+        server.join().unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
