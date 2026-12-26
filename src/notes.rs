@@ -111,7 +111,7 @@ impl Note {
         let mut r = crate::registry::Reference::new(self.key());
         r.source = Some(crate::registry::Source {
             path: source_path.to_owned(),
-            line: 1,
+            line: None,
         });
         let Ok(meta) = &self.meta else {
             return r;

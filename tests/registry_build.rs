@@ -187,13 +187,10 @@ fn a_catalogue_section_without_an_entry_line_keeps_its_previous_entry() {
         stderr.contains("papers: error: refs.md:1: entry-missing 1: Reference 1 has no entry line"),
         "{stderr}"
     );
-    // The metadata stays; the source line follows the section.
-    let mut after: serde_json::Value = serde_json::from_str(&entry(&dir, "1")).unwrap();
-    let mut before: serde_json::Value = serde_json::from_str(&before).unwrap();
-    assert_eq!(after["source"]["line"], 1);
-    assert_eq!(before["source"]["line"], 3);
-    after["source"] = serde_json::Value::Null;
-    before["source"] = serde_json::Value::Null;
+    // The metadata and source path stay (no volatile source.line).
+    let after: serde_json::Value = serde_json::from_str(&entry(&dir, "1")).unwrap();
+    let before: serde_json::Value = serde_json::from_str(&before).unwrap();
+    assert_eq!(after["source"], serde_json::json!({"path": "refs.md"}));
     assert_eq!(after, before);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -226,9 +223,242 @@ fn a_section_without_an_entry_line_still_updates_its_labelled_values() {
     assert_eq!(entry["title"], "First");
     assert_eq!(entry["ids"]["url"], "https://example.org/a");
     assert_eq!(entry["authors"], serde_json::json!(["Ann Lee", "Bo Chen"]));
+    assert_eq!(entry["source"], serde_json::json!({"path": "refs.md"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn adding_a_paragraph_to_one_catalogue_entry_leaves_other_registry_lines_unchanged() {
+    let dir = project("no-line-churn", "catalogue = \"refs.md\"\n");
+    let before_md = "\
+## Reference 1
+
+[1] Ann Lee. **First Paper**. Venue A, 2025. https://example.org/1
+
+Inspection depth: abstract.
+
+## Reference 2
+
+[2] Bo Chen. **Second Paper**. Venue B, 2025. https://example.org/2
+
+Inspection depth: method.
+
+## Reference 3
+
+[3] Cy Okafor. **Third Paper**. Venue C, 2025. https://example.org/3
+
+Inspection depth: full.
+";
+    std::fs::write(dir.join("refs.md"), before_md).unwrap();
+    let first = papers(&dir, &["registry", "build"]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let before_lines: Vec<String> = std::fs::read_to_string(dir.join("refs.jsonl"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(before_lines.len(), 3);
+    for line in &before_lines {
+        assert!(!line.contains("\"line\""), "no line field stored: {line}");
+    }
+
+    // Add a multi-line paragraph to entry 1 and update its depth; entries 2
+    // and 3 shift down in refs.md but must not change in refs.jsonl.
+    let after_md = before_md.replace(
+        "Inspection depth: abstract.",
+        "Added a long note paragraph on entry 1.\n\
+         Second line of the note.\n\
+         Third line of the note.\n\n\
+         Inspection depth: method.",
+    );
+    std::fs::write(dir.join("refs.md"), after_md).unwrap();
+    let second = papers(&dir, &["registry", "build"]);
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let after_lines: Vec<String> = std::fs::read_to_string(dir.join("refs.jsonl"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(after_lines.len(), 3);
+    assert_ne!(after_lines[0], before_lines[0], "entry 1 updated");
+    assert_eq!(after_lines[1], before_lines[1], "entry 2 unchanged");
+    assert_eq!(after_lines[2], before_lines[2], "entry 3 unchanged");
+
+    // Adding a prose-only paragraph to entry 1 changes zero lines in refs.jsonl.
+    let after_prose_md = std::fs::read_to_string(dir.join("refs.md"))
+        .unwrap()
+        .replace(
+            "Inspection depth: method.\n\n## Reference 2",
+            "Inspection depth: method.\n\nAnother prose paragraph.\n\n## Reference 2",
+        );
+    std::fs::write(dir.join("refs.md"), after_prose_md).unwrap();
+    let third = papers(&dir, &["registry", "build"]);
+    assert!(
+        third.status.success(),
+        "{}",
+        String::from_utf8_lossy(&third.stderr)
+    );
+    let after_prose_lines: Vec<String> = std::fs::read_to_string(dir.join("refs.jsonl"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(after_prose_lines, after_lines);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn rebuild_recovers_missing_texts_from_sidecar_manifests_without_clobbering_existing() {
+    let dir = project("manifest-recovery", "catalogue = \"docs/refs.md\"\n");
+    std::fs::write(
+        dir.join("research.toml"),
+        "[papers]\ncatalogue = \"docs/refs.md\"\nregistry = \"docs/refs.jsonl\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("docs/sources/text")).unwrap();
+    std::fs::write(
+        dir.join("docs/refs.md"),
+        "\
+## Reference 1
+
+[1] Ann Lee. **First Paper**. Venue A, 2025. https://example.org/1
+
+Inspection depth: full.
+
+## Reference 2
+
+[2] Bo Chen. **Second Paper**. Venue B, 2025. https://example.org/2
+
+Inspection depth: full.
+",
+    )
+    .unwrap();
+    let plain_manifest = serde_json::json!({
+        "path": "docs/sources/text/1.txt",
+        "sha256": "aaaa",
+        "origin": "https://example.org/1.pdf",
+        "retrieved": "2026-11-12T04:00:00Z",
+        "extraction": "plain",
+        "pdf_sha256": "pppp"
+    });
+    let docling_manifest = serde_json::json!({
+        "path": "docs/sources/text/1.docling.md",
+        "sha256": "bbbb",
+        "origin": "https://example.org/1.pdf",
+        "retrieved": "2026-11-12T04:05:00Z",
+        "extraction": "docling",
+        "extractor": "docling 2.150.0",
+        "pdf_sha256": "pppp"
+    });
+    let manifest_2 = serde_json::json!({
+        "path": "docs/sources/text/2.txt",
+        "sha256": "cccc",
+        "origin": "https://example.org/2.pdf",
+        "retrieved": "2026-11-12T05:00:00Z",
+        "extraction": "plain"
+    });
+    std::fs::write(
+        dir.join("docs/sources/text/1.json"),
+        format!("{plain_manifest}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("docs/sources/text/1.docling.json"),
+        format!("{docling_manifest}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("docs/sources/text/2.json"),
+        format!("{manifest_2}\n"),
+    )
+    .unwrap();
+    // A structure sidecar must not be read as a text manifest.
+    std::fs::write(
+        dir.join("docs/sources/text/1.txt.structure.json"),
+        r#"{"schema":"rf.paper-structure/1","text":{"path":"docs/sources/text/1.txt","sha256":"aaaa"}}"#,
+    )
+    .unwrap();
+
+    // Build with no prior registry (all texts[] absent): all manifests recover.
+    let first = papers(&dir, &["registry", "build"]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let read_entry = |key: &str| -> serde_json::Value {
+        let text = std::fs::read_to_string(dir.join("docs/refs.jsonl")).unwrap();
+        text.lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .find(|v| v["key"] == key)
+            .unwrap()
+    };
     assert_eq!(
-        entry["source"],
-        serde_json::json!({"path": "refs.md", "line": 5})
+        read_entry("1")["texts"],
+        serde_json::json!([plain_manifest, docling_manifest])
+    );
+    assert_eq!(read_entry("2")["texts"], serde_json::json!([manifest_2]));
+
+    // Delete texts[] from entry 1 (simulating taking the other side of a
+    // conflict) and customize entry 2's existing retrieved timestamp.
+    let existing_text_2 = serde_json::json!({
+        "path": "docs/sources/text/2.txt",
+        "sha256": "cccc",
+        "origin": "https://example.org/2.pdf",
+        "retrieved": "2026-11-12T04:59:00Z",
+        "extraction": "plain"
+    });
+    let mut lines: Vec<String> = Vec::new();
+    for l in std::fs::read_to_string(dir.join("docs/refs.jsonl"))
+        .unwrap()
+        .lines()
+    {
+        let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+        if v["key"] == "1" {
+            v["texts"] = serde_json::json!([]);
+        } else if v["key"] == "2" {
+            v["texts"] = serde_json::json!([existing_text_2]);
+        }
+        lines.push(v.to_string());
+    }
+    std::fs::write(dir.join("docs/refs.jsonl"), lines.join("\n") + "\n").unwrap();
+
+    let second = papers(&dir, &["registry", "build"]);
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    // Entry 1's texts came back from manifests; entry 2 kept its existing record untouched.
+    assert_eq!(
+        read_entry("1")["texts"],
+        serde_json::json!([plain_manifest, docling_manifest])
+    );
+    assert_eq!(
+        read_entry("2")["texts"],
+        serde_json::json!([existing_text_2])
+    );
+
+    // registry check agrees the rebuilt registry is up to date.
+    let check = papers(&dir, &["registry", "check", "--format", "jsonl"]);
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&check.stdout).trim().is_empty(),
+        "{}",
+        String::from_utf8_lossy(&check.stdout)
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -1,16 +1,18 @@
 //! `papers registry build` and `papers registry check`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use crate::card;
 use crate::catalogue::{self, Issue};
 use crate::check;
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::derivative;
 use crate::docling;
 use crate::finding::{self, Finding, Format, Severity};
 use crate::notes;
-use crate::registry::{self, Reference};
+use crate::registry::{self, Reference, Text};
+use crate::structure;
 
 /// Where registry records come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -27,6 +29,9 @@ pub struct Parsed {
     pub issues: Vec<Issue>,
     /// The source as shown in findings and records.
     pub source: String,
+    /// 1-based source line per key, for `registry check` evidence without
+    /// storing volatile line numbers in the registry.
+    pub lines: BTreeMap<String, usize>,
 }
 
 /// The default source: the catalogue when one is configured, else the notes.
@@ -52,6 +57,7 @@ pub fn parse_source(config: &Config, from: From) -> Result<Parsed, String> {
                 records: parsed.records,
                 issues: parsed.issues,
                 source,
+                lines: parsed.lines,
             })
         }
         From::Notes => {
@@ -100,10 +106,12 @@ pub fn parse_source(config: &Config, from: From) -> Result<Parsed, String> {
                 records.push(record);
             }
             registry::sort(&mut records);
+            let lines = records.iter().map(|r| (r.key.clone(), 1)).collect();
             Ok(Parsed {
                 records,
                 issues,
                 source: config.display(&config.notes),
+                lines,
             })
         }
     }
@@ -189,10 +197,171 @@ fn fill_from(r: &mut Reference, prev: &Reference) {
     fill(&mut r.duplicate_of, &prev.duplicate_of);
 }
 
+/// File-name-safe form of a registry key (matching `papers read --key`).
+fn file_name_key(key: &str) -> String {
+    let safe: String = key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.starts_with('.') || safe.is_empty() {
+        format!("_{safe}")
+    } else {
+        safe
+    }
+}
+
+/// Normalizes a relative path string (`./a//b.txt` → `a/b.txt`) for duplicate
+/// detection in `texts[]`.
+fn norm_rel(path: &str) -> String {
+    config::normalize(Path::new(path))
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Directories that may hold `<key>.json` / `<key>.docling.json` manifests
+/// beside extracted texts: any directory already named by `records`, then
+/// `<registry parent>/sources/text`, `<catalogue parent>/sources/text`,
+/// `<card_dir parent>/text`, and `<root>/sources/text`.
+fn candidate_text_dirs(config: &Config, records: &[Reference]) -> Vec<PathBuf> {
+    let mut seen = BTreeSet::new();
+    let mut dirs = Vec::new();
+    let mut push = |dir: PathBuf| {
+        let dir = config::normalize(&dir);
+        if seen.insert(dir.clone()) && dir.is_dir() {
+            dirs.push(dir);
+        }
+    };
+    let mut from_texts = BTreeSet::new();
+    for r in records {
+        for t in &r.texts {
+            if let Some(parent) = config.root.join(&t.path).parent() {
+                from_texts.insert(config::normalize(parent));
+            }
+        }
+    }
+    for dir in from_texts {
+        push(dir);
+    }
+    if let Some(parent) = config.registry.parent() {
+        push(parent.join("sources/text"));
+    }
+    if let Some(parent) = config.catalogue.as_deref().and_then(Path::parent) {
+        push(parent.join("sources/text"));
+    }
+    if let Some(parent) = config.card_dir.parent() {
+        push(parent.join("text"));
+    }
+    push(config.root.join("sources/text"));
+    dirs
+}
+
+/// Recovers missing `texts[]` records from sidecar `<key>.json` and
+/// `<key>.docling.json` manifests in the project's text directory so rebuilding
+/// after taking the other side of a `references.jsonl` conflict loses no text
+/// record. Any text already recorded for an entry at the same path stays as it
+/// was.
+fn recover_texts_from_manifests(config: &Config, records: &mut [Reference]) {
+    let dirs = candidate_text_dirs(config, records);
+    if dirs.is_empty() {
+        return;
+    }
+    let mut by_key_name: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_text_stem: BTreeMap<(PathBuf, String), usize> = BTreeMap::new();
+    for (idx, r) in records.iter().enumerate() {
+        by_key_name.entry(file_name_key(&r.key)).or_insert(idx);
+        for t in &r.texts {
+            let full = config::normalize(&config.root.join(&t.path));
+            if let (Some(parent), Some(name)) =
+                (full.parent(), full.file_name().and_then(|n| n.to_str()))
+                && let Some(stem) = name.strip_suffix(".txt")
+            {
+                by_text_stem
+                    .entry((parent.to_owned(), stem.to_owned()))
+                    .or_insert(idx);
+            }
+        }
+    }
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut manifests: Vec<(String, bool, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.ends_with(structure::SUFFIX) {
+                continue;
+            }
+            if let Some(stem) = name.strip_suffix(docling::MANIFEST_SUFFIX) {
+                manifests.push((stem.to_owned(), true, path));
+            } else if let Some(stem) = name.strip_suffix(".json") {
+                manifests.push((stem.to_owned(), false, path));
+            }
+        }
+        // Sort by stem, plain/layout (`false`) before Docling (`true`), so
+        // recovered texts follow the natural plain-then-docling order.
+        manifests.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+
+        for (stem, _is_docling, manifest_path) in manifests {
+            let Some(&idx) = by_key_name
+                .get(&stem)
+                .or_else(|| by_text_stem.get(&(dir.clone(), stem.clone())))
+            else {
+                continue;
+            };
+            let Ok(bytes) = std::fs::read(&manifest_path) else {
+                continue;
+            };
+            let Ok(mut text) = serde_json::from_slice::<Text>(&bytes) else {
+                continue;
+            };
+            if text.path.trim().is_empty() || text.sha256.trim().is_empty() {
+                continue;
+            }
+            // Legacy manifests written from a subdirectory (e.g. `sources/text/49.txt`
+            // sitting inside `docs/research/sources/text/49.json`) still point at the
+            // sibling text file in `dir`; normalize to project-root relative path.
+            if !config.root.join(&text.path).is_file()
+                && let Some(fname) = Path::new(&text.path).file_name()
+            {
+                let sibling = dir.join(fname);
+                if sibling.is_file() {
+                    text.path = config.display(&sibling);
+                }
+            }
+            let want = norm_rel(&text.path);
+            let already = records[idx]
+                .texts
+                .iter()
+                .any(|existing| norm_rel(&existing.path) == want);
+            if !already {
+                records[idx].texts.push(text);
+            }
+        }
+    }
+}
+
 /// Merges the parsed records into `previous`. An entry whose main text could
 /// not be read keeps the recorded values the text no longer gives; for notes,
-/// a recorded depth stays when the note gives none.
-fn merge(from: From, parsed: &Parsed, previous: Vec<Reference>) -> (Vec<Reference>, Vec<String>) {
+/// a recorded depth stays when the note gives none. Missing `texts[]` records
+/// are recovered from sidecar manifests in the text directory.
+fn merge(
+    config: &Config,
+    from: From,
+    parsed: &Parsed,
+    previous: Vec<Reference>,
+) -> (Vec<Reference>, Vec<String>) {
     let unreadable: BTreeSet<&str> = parsed
         .issues
         .iter()
@@ -214,7 +383,9 @@ fn merge(from: From, parsed: &Parsed, previous: Vec<Reference>) -> (Vec<Referenc
     if from == From::Notes {
         registry::keep_recorded_depth(&mut fresh, &previous);
     }
-    registry::merge(fresh, previous)
+    let (mut merged, vanished) = registry::merge(fresh, previous);
+    recover_texts_from_manifests(config, &mut merged);
+    (merged, vanished)
 }
 
 /// Writes the registry even when parsing finds errors, so one bad entry does
@@ -235,7 +406,7 @@ pub fn build(config: &Config, from: From, dry_run: bool) -> Result<bool, String>
         );
     }
     let merge = |records: &mut Vec<Reference>| {
-        let (merged, vanished) = merge(from, &parsed, std::mem::take(records));
+        let (merged, vanished) = merge(config, from, &parsed, std::mem::take(records));
         *records = merged;
         vanished
     };
@@ -282,12 +453,12 @@ pub fn check(config: &Config, from: Option<From>, format: Format) -> Result<bool
         None => None,
     };
     let mut findings: Vec<Finding> = Vec::new();
-    let records = match from {
+    let (records, lines) = match from {
         Some(from) => {
             let parsed = parse_source(config, from)?;
             findings.extend(check::issue_findings(&parsed.issues));
             let (merged, vanished) =
-                merge(from, &parsed, existing.clone().unwrap_or_default());
+                merge(config, from, &parsed, existing.clone().unwrap_or_default());
             for key in vanished {
                 findings.push(Finding::new(
                     "key-missing-from-source",
@@ -306,16 +477,19 @@ pub fn check(config: &Config, from: Option<From>, format: Format) -> Result<bool
                     format!("{registry_name} differs from {}; run papers registry build", parsed.source),
                 ));
             }
-            merged
+            (merged, parsed.lines)
         }
-        None => existing.ok_or_else(|| {
-            format!(
-                "nothing to check: no catalogue configured, no notes directory {}, and no registry {registry_name}",
-                config.display(&config.notes)
-            )
-        })?,
+        None => (
+            existing.ok_or_else(|| {
+                format!(
+                    "nothing to check: no catalogue configured, no notes directory {}, and no registry {registry_name}",
+                    config.display(&config.notes)
+                )
+            })?,
+            BTreeMap::new(),
+        ),
     };
-    findings.extend(check::check(&records));
+    findings.extend(check::check_with_lines(&records, &lines));
     findings.extend(derivative::check(config, &records, |r| {
         let path = card::path(config, &r.key);
         // A card made from the Docling text is made again from it.
