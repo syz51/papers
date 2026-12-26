@@ -588,3 +588,72 @@ Inspection depth: abstract.
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn catalogue_build_skips_page_ranges_and_check_flags_year_id_mismatch() {
+    let dir = project("page-range-year", "catalogue = \"refs.md\"\n");
+    std::fs::write(
+        dir.join("refs.md"),
+        "\
+## Reference 807
+
+[807] Stephen A. Hillegeist; James P. Kavourakis; Matthew Pinnuck. **The association between quarter length, forecast errors, and firms' voluntary disclosures**. *Accounting & Finance 63(2), 1885-1918 (2022)*. DOI [10.1111/acfi.12933](https://doi.org/10.1111/acfi.12933). Accessed 12 November 2026.
+
+Inspection depth: abstract.
+
+## Reference 852
+
+[852] Mansi Uniyal; Mukul Singh; Ryan Nadel. **Agentic Context Strategies for Multi-Format Document Understanding**. Proceedings of ACL (Volume 6: Industry Track), pp. 1956–1966, 2026. DOI 10.18653/v1/2026.acl-industry.133. [Original](https://aclanthology.org/2026.acl-industry.133.pdf). Accessed 18 November 2026.
+
+Inspection depth: method.
+",
+    )
+    .unwrap();
+
+    let build = papers(&dir, &["registry", "build"]);
+    let stderr = String::from_utf8_lossy(&build.stderr);
+    assert!(build.status.success(), "{stderr}");
+    let r807: serde_json::Value = serde_json::from_str(&entry(&dir, "807")).unwrap();
+    let r852: serde_json::Value = serde_json::from_str(&entry(&dir, "852")).unwrap();
+    assert_eq!(r807["year"], 2022);
+    assert_eq!(r852["year"], 2026);
+
+    let check = papers(&dir, &["registry", "check", "--format", "jsonl"]);
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&check.stdout).trim().is_empty(),
+        "{}",
+        String::from_utf8_lossy(&check.stdout)
+    );
+
+    // An entry whose parsed year still differs widely from its DOI or arXiv id
+    // (for example, a manual typo in the source) triggers `year-id-mismatch`.
+    std::fs::write(
+        dir.join("refs.md"),
+        "\
+## Reference 852
+
+[852] Mansi Uniyal; Mukul Singh; Ryan Nadel. **Agentic Context Strategies for Multi-Format Document Understanding**. Proceedings of ACL, 1956. DOI 10.18653/v1/2026.acl-industry.133. [Original](https://aclanthology.org/2026.acl-industry.133.pdf). Accessed 18 November 2026.
+
+Inspection depth: method.
+",
+    )
+    .unwrap();
+    let check_mismatch = papers(&dir, &["registry", "check", "--format", "jsonl"]);
+    assert!(check_mismatch.status.success());
+    let findings: Vec<serde_json::Value> = String::from_utf8_lossy(&check_mismatch.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["rule"] == "year-id-mismatch" && f["subject"] == "852"),
+        "{findings:#?}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

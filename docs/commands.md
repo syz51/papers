@@ -101,6 +101,7 @@ Every write (`registry build`, `registry remove`, `registry attach`, `registry r
 | `duplicate-chain` | warn | `duplicate_of` names a key that is itself a duplicate. The message names the key the chain ends at, which `duplicate_of` should name. |
 | `verified-mismatch` | warn | `verify --record` recorded `mismatch` or `not-found` in `verified.status`; `match` and `manual` give no finding. Check the entry, then run `verify --keys <key> --record` again. |
 | `malformed-doi` | warn | The `doi` does not parse as a DOI, or ends in a character other than an ASCII letter, an ASCII digit or `)`, such as a stray backtick. A few valid DOIs, such as old SICI DOIs ending in `#`, also get it. |
+| `year-id-mismatch` | warn | The entry's `year` differs widely from a year embedded in its DOI (`> 10` years) or arXiv id (`> 10` years earlier or `> 15` years later), catching stale or misparsed years such as a page number read as a publication year. |
 | `no-identifier` | warn | The entry has no DOI, arXiv id or URL. |
 | `malformed-date` | error (warn for reported dates) | An access date, a reported date, `checked` or `verified.at` is not a calendar date. |
 | `invalid-value` | error | `type` or `depth` is outside the `rf.reference/1` vocabulary, `verified.status` is not `match`, `mismatch`, `not-found` or `manual`, or `ids.openalex` is not an OpenAlex work id. |
