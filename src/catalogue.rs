@@ -114,6 +114,10 @@ re!(
     ARROW_ALIAS,
     r"(\d+)\s*→\s*(\d+)\s+(?:historical\s+)?alias\b"
 );
+re!(
+    PAGE_REF,
+    r"(?i)\b(?:pp\.?|p\.)\s*[A-Za-z]?\d+(?:\s*[-–−]\s*[A-Za-z]?\d+)?"
+);
 
 /// A section's lines: `(line number, text)`.
 struct Section<'a> {
@@ -727,12 +731,53 @@ fn first_sentence(s: &str) -> Option<String> {
     (!v.is_empty()).then_some(v)
 }
 
+fn is_range_dash(c: char) -> bool {
+    matches!(c, '-' | '\u{2013}' | '\u{2212}')
+}
+
+/// True when `rest` starts with a month (`01`–`12` or `1`–`12`), optionally
+/// followed by `-DD` (`01`–`31` or `1`–`31`), as in `2026-05-31` or `2025-10`.
+fn is_iso_date_tail(rest: &str) -> bool {
+    let m_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=2).contains(&m_len) {
+        return false;
+    }
+    let Ok(month) = rest[..m_len].parse::<u8>() else {
+        return false;
+    };
+    if !(1..=12).contains(&month) {
+        return false;
+    }
+    let after_m = &rest[m_len..];
+    if let Some(day_part) = after_m.strip_prefix('-')
+        && day_part.as_bytes().first().is_some_and(u8::is_ascii_digit)
+    {
+        let d_len = day_part.bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=2).contains(&d_len) {
+            return false;
+        }
+        let Ok(day) = day_part[..d_len].parse::<u8>() else {
+            return false;
+        };
+        if !(1..=31).contains(&day) {
+            return false;
+        }
+        let after_d = &day_part[d_len..];
+        return !after_d
+            .strip_prefix('-')
+            .is_some_and(|s| s.as_bytes().first().is_some_and(u8::is_ascii_digit));
+    }
+    true
+}
+
 /// First plausible year (1900–2099) standing alone as four digits, after
-/// removing DOIs, arXiv ids and URLs whose digits are not years.
+/// removing DOIs, arXiv ids, URLs and page references whose digits are not
+/// years.
 fn first_year(s: &str) -> Option<i64> {
     let s = BARE_URL.replace_all(s, " ");
     let s = DOI.replace_all(&s, " ");
     let s = ARXIV_TEXT.replace_all(&s, " ");
+    let s = PAGE_REF.replace_all(&s, " ");
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -747,7 +792,18 @@ fn first_year(s: &str) -> Option<i64> {
                 && start > 1
                 && bytes[start - 2].is_ascii_digit())
                 || (i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit());
-            if i - start == 4 && !dotted {
+            // A digit run joined to another by '-', '–', or '−' is a page range
+            // such as 1885-1918 or 1956–1966, unless it starts an ISO date
+            // like 2026-05-31 or 2025-10.
+            let mut before = s[..start].chars().rev();
+            let dash_before = before.next().is_some_and(is_range_dash)
+                && before.next().is_some_and(|c| c.is_ascii_digit());
+            let mut after = s[i..].chars();
+            let dash_char = after.next().filter(|&c| is_range_dash(c));
+            let dash_after = dash_char.is_some()
+                && after.next().is_some_and(|c| c.is_ascii_digit())
+                && !(dash_char == Some('-') && !dash_before && is_iso_date_tail(&s[i + 1..]));
+            if i - start == 4 && !dotted && !dash_before && !dash_after {
                 let y: i64 = s[start..i].parse().unwrap_or_default();
                 if (1900..=2099).contains(&y) {
                     return Some(y);
@@ -1658,6 +1714,27 @@ Inspection depth: original page fetched; abstract only.
         assert_eq!(first_year("SIGIR2003, pp.10–17"), Some(2003));
         assert_eq!(first_year("Vol4283, revision 1703157"), None);
         assert_eq!(first_year("https://example.org/2020/x"), None);
+    }
+
+    #[test]
+    fn skips_page_numbers_and_page_ranges_when_finding_years() {
+        assert_eq!(
+            first_year("Industry Track), pp. 1956–1966, 2026"),
+            Some(2026)
+        );
+        assert_eq!(
+            first_year("Accounting & Finance 63(2), 1885-1918 (2022)"),
+            Some(2022)
+        );
+        assert_eq!(first_year("Proceedings, p. 1956, 2026"), Some(2026));
+        assert_eq!(first_year("Proceedings, p.1956"), None);
+        assert_eq!(first_year("Journal 12(3), 1956-1966, 2026"), Some(2026));
+        assert_eq!(first_year("Journal 12(3), 1956–1966"), None);
+        assert_eq!(first_year("Accounting & Finance 63(2), 1885-1918"), None);
+        assert_eq!(first_year("FindingsEMNLP2025,pp1956–1966"), Some(2025));
+        assert_eq!(first_year("IEEE S&P 2026, pp. 1956–1966"), Some(2026));
+        assert_eq!(first_year("Preprint, 2025-10"), Some(2025));
+        assert_eq!(first_year("SIGIR2003, pp.10–17"), Some(2003));
     }
 
     #[test]
