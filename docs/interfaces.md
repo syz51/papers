@@ -41,6 +41,10 @@ text: <path>
 - The last stdout line of a successful `read` stays the text's manifest as one JSON object.
 - A run without `--extraction docling` ignores the entry's Docling text: it never answers such a run, and such a run never replaces it.
 
+- `read` prints `registered: key …` first as above, and `seen` checks every other `git worktree list` checkout's registry in addition to the local registry and notes. A hit from another worktree uses origin `worktree:<branch>` in text output (`<key>\tworktree:<branch>\t<by>`) and adds `"branch": "<branch>"` in `--json`; local matches suppress redundant worktree hits for the same key. A worktree whose registry is missing or unreadable is skipped with a notice on stderr (`papers: note: …`), not an error.
+- `papers next` reserves numeric catalogue keys in `<main>/<state_dir>/papers/reserved-keys.json` (`rf.papers-reserved/1`) under an exclusive `reserved-keys.json.lock` file, counting keys from this checkout, the default branch, every other `git worktree list` checkout, and prior reservations.
+- `papers registry check` also compares entries against other `git worktree list` checkouts' registries and reports `worktree-duplicate-doi`, `worktree-duplicate-arxiv`, and `worktree-key-conflict` (all `warn`, naming the other worktree's branch in `message` and `data.branch`), skipping missing or unreadable worktree registries with a notice on stderr.
+
 ## The Docling text: a second entry in `texts`
 
 `papers read --key <key> --extraction docling --record` adds a second text to an entry. The entry's plain or layout text, its `<name>.txt` and its `<name>.json` manifest are not changed.

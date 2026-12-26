@@ -13,6 +13,7 @@ use crate::finding::{self, Finding, Format, Severity};
 use crate::notes;
 use crate::registry::{self, Reference, Text};
 use crate::structure;
+use crate::worktree;
 
 /// Where registry records come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -493,6 +494,15 @@ pub fn check(config: &Config, from: Option<From>, format: Format) -> Result<bool
         ),
     };
     findings.extend(check::check_with_lines(&records, &lines));
+    let other_wt = worktree::other_registries(config)?;
+    for notice in &other_wt.notices {
+        eprintln!("papers: note: {notice}");
+    }
+    findings.extend(check::check_other_worktrees(
+        &records,
+        &lines,
+        &other_wt.registries,
+    ));
     findings.extend(derivative::check(config, &records, |r| {
         let path = card::path(config, &r.key);
         // A card made from the Docling text is made again from it.

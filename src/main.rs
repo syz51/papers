@@ -20,6 +20,7 @@ mod finding;
 mod graph;
 mod http;
 mod id;
+mod next;
 mod notes;
 mod openalex;
 mod pdf;
@@ -36,6 +37,7 @@ mod structure;
 mod text;
 mod verify;
 mod work;
+mod worktree;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
@@ -227,9 +229,10 @@ enum Command {
         #[arg(long, value_enum, default_value_t = finding::Format::Text)]
         format: finding::Format,
     },
-    /// Report whether a work is already in the registry or notes, by DOI, arXiv id,
-    /// URL, or normalized title; prints matching keys. When an arXiv id has no local
-    /// match, resolves its arXiv metadata and matches by DOI or normalized title.
+    /// Report whether a work is already in the registry or notes (including
+    /// other git worktrees' registries), by DOI, arXiv id, URL, or normalized
+    /// title; prints matching keys. When an arXiv id has no local match,
+    /// resolves its arXiv metadata and matches by DOI or normalized title.
     /// Exit 0 if seen, 1 if not.
     Seen {
         #[arg(
@@ -241,9 +244,27 @@ enum Command {
         /// Look the work up by title (case, accents, and punctuation ignored).
         #[arg(long, value_name = "TITLE")]
         title: Option<String>,
-        /// One JSON object per match: key, origin, by.
+        /// One JSON object per match: key, origin, by (plus branch for another worktree).
         #[arg(long)]
         json: bool,
+    },
+    /// Print the next free numeric catalogue reference number across this
+    /// checkout, the default branch, and every other `git worktree list`
+    /// checkout, reserving it in the main checkout's ignored state directory
+    /// so concurrent worktrees do not take the same number.
+    Next {
+        /// How many consecutive numbers to print (and reserve), one per line.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..=1000))]
+        count: u64,
+        /// Only print the number(s); do not record a reservation.
+        #[arg(long)]
+        peek: bool,
+        /// Numbered Markdown catalogue (overrides [papers] catalogue).
+        #[arg(long, value_name = "PATH")]
+        catalogue: Option<PathBuf>,
+        /// Registry file (overrides [papers] registry).
+        #[arg(long, value_name = "PATH")]
+        registry: Option<PathBuf>,
     },
     /// List the works a paper cites (OpenAlex, else Semantic Scholar, else the
     /// registered paper's local text), marking those already in the registry or notes.
@@ -1315,6 +1336,12 @@ fn main() -> ExitCode {
             title.as_deref(),
             json,
         ),
+        Command::Next {
+            count,
+            peek,
+            catalogue,
+            registry,
+        } => next_cmd(config, count, peek, catalogue, registry),
         Command::Refs { args } => refs_cmd(&http, &config, &args),
         Command::CitedBy { args, since, sort } => citations(
             &http,
@@ -1572,6 +1599,30 @@ fn cite_docs(config: &config::Config, o: &CiteOptions) -> Result<bool, String> {
     Ok(true)
 }
 
+fn next_cmd(
+    mut config: config::Config,
+    count: u64,
+    peek: bool,
+    catalogue: Option<PathBuf>,
+    registry_path: Option<PathBuf>,
+) -> Result<bool, String> {
+    let cwd = std::env::current_dir().map_err(|e| format!("current directory: {e}"))?;
+    if let Some(path) = registry_path {
+        config.registry = config::normalize(&cwd.join(path));
+    }
+    if let Some(path) = catalogue {
+        config.catalogue = Some(config::normalize(&cwd.join(path)));
+    }
+    let result = next::next_numbers(&config, count, peek)?;
+    for notice in &result.notices {
+        eprintln!("papers: note: {notice}");
+    }
+    for n in result.numbers {
+        println!("{n}");
+    }
+    Ok(true)
+}
+
 fn seen(
     arxiv: &Client,
     config: &config::Config,
@@ -1579,7 +1630,10 @@ fn seen(
     title: Option<&str>,
     json: bool,
 ) -> Result<bool, String> {
-    let index = seen::Index::load(config)?;
+    let (index, notices) = seen::Index::load_with_worktrees(config)?;
+    for notice in &notices {
+        eprintln!("papers: note: {notice}");
+    }
     if !index.loaded {
         return Err(format!(
             "nothing to look in: no registry {} and no notes directory {}",
@@ -1594,7 +1648,8 @@ fn seen(
             ..seen::Query::default()
         },
     };
-    let hits = seen::lookup_or_resolve(&index, &query, arxiv)?;
+    let hits =
+        seen::suppress_redundant_worktree_hits(seen::lookup_or_resolve(&index, &query, arxiv)?);
     for h in &hits {
         if json {
             println!("{}", serde_json::to_string(h).expect("hits serialize"));
