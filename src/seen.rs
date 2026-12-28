@@ -2,7 +2,7 @@
 //! by DOI, arXiv id (any version), OpenAlex id, normalized URL, or normalized
 //! title.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::arxiv;
 use crate::atom::Paper;
@@ -12,17 +12,22 @@ use crate::notes;
 use crate::refs::{Doi, Ref};
 use crate::registry::{self, Reference, key_order};
 use crate::text;
+use crate::worktree;
 
 /// One archive entry that matched a lookup.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Hit {
     pub key: String,
-    /// `registry` or the note's path.
+    /// `registry`, the note's path, or `worktree:<branch>` for another
+    /// worktree's registry.
     pub origin: String,
     /// The identifier that matched: `doi`, `arxiv`, `openalex`, `url`, `title`,
     /// or `arxiv->doi` / `arxiv->title` when an arXiv id was resolved through
     /// arXiv metadata.
     pub by: &'static str,
+    /// Present when the hit came from another git worktree's registry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 /// The origin of a registry entry's hits.
@@ -30,10 +35,10 @@ const REGISTRY: &str = "registry";
 
 #[derive(Default)]
 pub struct Index {
-    map: BTreeMap<String, Vec<(String, String)>>,
-    /// Whether any source (registry or notes) existed.
+    map: BTreeMap<String, Vec<(String, String, Option<String>)>>,
+    /// Whether any source (registry, notes, or another worktree's registry) existed.
     pub loaded: bool,
-    /// The registry's entries, by key.
+    /// The local registry's entries, by key.
     registry: BTreeMap<String, Reference>,
 }
 
@@ -93,6 +98,27 @@ impl Index {
         Ok(index)
     }
 
+    /// Indexes the local registry, notes directory, and every other git
+    /// worktree's registry, returning any skip notices for worktrees whose
+    /// registry was missing or unreadable.
+    pub fn load_with_worktrees(config: &Config) -> Result<(Index, Vec<String>), String> {
+        let mut index = Index::load(config)?;
+        let other = worktree::other_registries(config)?;
+        for wt in &other.registries {
+            index.add_worktree_registry(&wt.branch, &wt.records);
+        }
+        Ok((index, other.notices))
+    }
+
+    /// Indexes another git worktree's registry under origin `worktree:<branch>`.
+    pub fn add_worktree_registry(&mut self, branch: &str, records: &[Reference]) {
+        self.loaded = true;
+        let origin = format!("worktree:{branch}");
+        for r in records {
+            self.add_with_branch(r, &origin, Some(branch));
+        }
+    }
+
     /// An index of registry entries only.
     pub fn of_registry(records: Vec<Reference>) -> Index {
         let mut index = Index {
@@ -105,14 +131,14 @@ impl Index {
         index
     }
 
-    /// The first note (not the registry) filed under an index key such as
-    /// `arxiv:<id>` or `doi:<doi>`, by its path.
+    /// The first note (not the registry or another worktree) filed under an
+    /// index key such as `arxiv:<id>` or `doi:<doi>`, by its path.
     pub fn note(&self, key: &str) -> Option<&str> {
         self.map
             .get(key)?
             .iter()
-            .find(|(_, origin)| origin != "registry")
-            .map(|(_, origin)| origin.as_str())
+            .find(|(_, origin, branch)| branch.is_none() && origin != REGISTRY)
+            .map(|(_, origin, _)| origin.as_str())
     }
 
     /// Indexes a registry entry and keeps it for [`Index::registered`].
@@ -125,12 +151,16 @@ impl Index {
     pub fn registered(&self, q: &Query) -> Vec<&Reference> {
         self.lookup(q)
             .iter()
-            .filter(|h| h.origin == REGISTRY)
+            .filter(|h| h.branch.is_none() && h.origin == REGISTRY)
             .filter_map(|h| self.registry.get(&h.key))
             .collect()
     }
 
     pub fn add(&mut self, r: &Reference, origin: &str) {
+        self.add_with_branch(r, origin, None);
+    }
+
+    fn add_with_branch(&mut self, r: &Reference, origin: &str, branch: Option<&str>) {
         let keys = [
             r.ids.doi.as_deref().and_then(doi_key),
             r.ids.arxiv.as_deref().and_then(arxiv_key),
@@ -145,7 +175,7 @@ impl Index {
         ];
         for k in keys.into_iter().flatten() {
             let entry = self.map.entry(k).or_default();
-            let item = (r.key.clone(), origin.to_owned());
+            let item = (r.key.clone(), origin.to_owned(), branch.map(str::to_owned));
             if !entry.contains(&item) {
                 entry.push(item);
             }
@@ -163,17 +193,21 @@ impl Index {
         let mut hits: Vec<Hit> = Vec::new();
         for (by, k) in probes {
             let Some(k) = k else { continue };
-            for (key, origin) in self.map.get(&k).into_iter().flatten() {
-                if !hits.iter().any(|h| &h.key == key && &h.origin == origin) {
+            for (key, origin, branch) in self.map.get(&k).into_iter().flatten() {
+                if !hits
+                    .iter()
+                    .any(|h| &h.key == key && &h.origin == origin && &h.branch == branch)
+                {
                     hits.push(Hit {
                         key: key.clone(),
                         origin: origin.clone(),
                         by,
+                        branch: branch.clone(),
                     });
                 }
             }
         }
-        hits.sort_by(|a, b| key_order(&a.key, &b.key).then_with(|| a.origin.cmp(&b.origin)));
+        sort_hits(&mut hits);
         hits
     }
 
@@ -200,19 +234,45 @@ impl Index {
         }
         let mut hits: Vec<Hit> = Vec::new();
         for (by, k) in probes {
-            for (key, origin) in self.map.get(&k).into_iter().flatten() {
-                if !hits.iter().any(|h| &h.key == key && &h.origin == origin) {
+            for (key, origin, branch) in self.map.get(&k).into_iter().flatten() {
+                if !hits
+                    .iter()
+                    .any(|h| &h.key == key && &h.origin == origin && &h.branch == branch)
+                {
                     hits.push(Hit {
                         key: key.clone(),
                         origin: origin.clone(),
                         by,
+                        branch: branch.clone(),
                     });
                 }
             }
         }
-        hits.sort_by(|a, b| key_order(&a.key, &b.key).then_with(|| a.origin.cmp(&b.origin)));
+        sort_hits(&mut hits);
         hits
     }
+}
+
+fn sort_hits(hits: &mut [Hit]) {
+    hits.sort_by(|a, b| {
+        key_order(&a.key, &b.key)
+            .then_with(|| a.branch.is_some().cmp(&b.branch.is_some()))
+            .then_with(|| a.origin.cmp(&b.origin))
+    });
+}
+
+/// Drops worktree hits whose key already matched in this checkout's local
+/// registry (shared history across worktrees), while keeping worktree-only
+/// matches and matches under a different key in another worktree.
+pub fn suppress_redundant_worktree_hits(hits: Vec<Hit>) -> Vec<Hit> {
+    let local_registry_keys: BTreeSet<String> = hits
+        .iter()
+        .filter(|h| h.branch.is_none() && h.origin == REGISTRY)
+        .map(|h| h.key.clone())
+        .collect();
+    hits.into_iter()
+        .filter(|h| h.branch.is_none() || !local_registry_keys.contains(&h.key))
+        .collect()
 }
 
 /// Looks up `query` in `index`; when it finds nothing and `query` names an
@@ -490,6 +550,7 @@ mod tests {
                 key: "87".into(),
                 origin: REGISTRY.into(),
                 by: "arxiv->doi",
+                branch: None,
             }]
         );
 
@@ -506,6 +567,7 @@ mod tests {
                 key: "157".into(),
                 origin: REGISTRY.into(),
                 by: "arxiv->title",
+                branch: None,
             }]
         );
 
@@ -517,6 +579,7 @@ mod tests {
                 key: "201".into(),
                 origin: REGISTRY.into(),
                 by: "arxiv->doi",
+                branch: None,
             }]
         );
 
@@ -570,5 +633,63 @@ mod tests {
             lookup_or_resolve(&idx, &parse_input("2601.77777").unwrap(), &client).unwrap_err();
         assert!(err.contains("arXiv lookup failed for 2601.77777"), "{err}");
         assert_eq!(server.join().unwrap().len(), ATTEMPTS as usize);
+    }
+
+    #[test]
+    fn worktree_hits_preserve_branch_and_suppress_redundant_local_keys() {
+        let mut shared = Reference::new("10".into());
+        shared.ids.doi = Some("10.1234/shared.10".into());
+
+        let mut peer_only = Reference::new("891".into());
+        peer_only.ids.arxiv = Some("2604.14227".into());
+
+        let mut peer_diff_key = Reference::new("892".into());
+        peer_diff_key.ids.doi = Some("10.1234/shared.10".into());
+
+        let mut idx = Index::default();
+        idx.add_registered(shared.clone());
+        idx.add_worktree_registry("task/peer", &[shared, peer_only, peer_diff_key]);
+
+        // Worktree entries are never treated as local registered entries or notes.
+        assert!(
+            idx.registered(&parse_input("2604.14227").unwrap())
+                .is_empty()
+        );
+        assert_eq!(idx.note("arxiv:2604.14227"), None);
+
+        // Worktree-only match keeps branch.
+        let hits =
+            suppress_redundant_worktree_hits(idx.lookup(&parse_input("2604.14227").unwrap()));
+        assert_eq!(
+            hits,
+            vec![Hit {
+                key: "891".into(),
+                origin: "worktree:task/peer".into(),
+                by: "arxiv",
+                branch: Some("task/peer".into()),
+            }]
+        );
+
+        // Shared key 10 from peer is suppressed, while peer's different key 892 stays.
+        let hits = suppress_redundant_worktree_hits(
+            idx.lookup(&parse_input("10.1234/shared.10").unwrap()),
+        );
+        assert_eq!(
+            hits,
+            vec![
+                Hit {
+                    key: "10".into(),
+                    origin: REGISTRY.into(),
+                    by: "doi",
+                    branch: None,
+                },
+                Hit {
+                    key: "892".into(),
+                    origin: "worktree:task/peer".into(),
+                    by: "doi",
+                    branch: Some("task/peer".into()),
+                },
+            ]
+        );
     }
 }

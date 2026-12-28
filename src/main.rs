@@ -20,6 +20,7 @@ mod finding;
 mod graph;
 mod http;
 mod id;
+mod next;
 mod notes;
 mod openalex;
 mod pdf;
@@ -36,6 +37,7 @@ mod structure;
 mod text;
 mod verify;
 mod work;
+mod worktree;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
@@ -227,9 +229,10 @@ enum Command {
         #[arg(long, value_enum, default_value_t = finding::Format::Text)]
         format: finding::Format,
     },
-    /// Report whether a work is already in the registry or notes, by DOI, arXiv id,
-    /// URL, or normalized title; prints matching keys. When an arXiv id has no local
-    /// match, resolves its arXiv metadata and matches by DOI or normalized title.
+    /// Report whether a work is already in the registry or notes (including
+    /// other git worktrees' registries), by DOI, arXiv id, URL, or normalized
+    /// title; prints matching keys. When an arXiv id has no local match,
+    /// resolves its arXiv metadata and matches by DOI or normalized title.
     /// Exit 0 if seen, 1 if not.
     Seen {
         #[arg(
@@ -241,9 +244,27 @@ enum Command {
         /// Look the work up by title (case, accents, and punctuation ignored).
         #[arg(long, value_name = "TITLE")]
         title: Option<String>,
-        /// One JSON object per match: key, origin, by.
+        /// One JSON object per match: key, origin, by (plus branch for another worktree).
         #[arg(long)]
         json: bool,
+    },
+    /// Print the next free numeric catalogue reference number across this
+    /// checkout, the default branch, and every other `git worktree list`
+    /// checkout, reserving it in the main checkout's ignored state directory
+    /// so concurrent worktrees do not take the same number.
+    Next {
+        /// How many consecutive numbers to print (and reserve), one per line.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..=1000))]
+        count: u64,
+        /// Only print the number(s); do not record a reservation.
+        #[arg(long)]
+        peek: bool,
+        /// Numbered Markdown catalogue (overrides [papers] catalogue).
+        #[arg(long, value_name = "PATH")]
+        catalogue: Option<PathBuf>,
+        /// Registry file (overrides [papers] registry).
+        #[arg(long, value_name = "PATH")]
+        registry: Option<PathBuf>,
     },
     /// List the works a paper cites (OpenAlex, else Semantic Scholar, else the
     /// registered paper's local text), marking those already in the registry or notes.
@@ -1315,6 +1336,12 @@ fn main() -> ExitCode {
             title.as_deref(),
             json,
         ),
+        Command::Next {
+            count,
+            peek,
+            catalogue,
+            registry,
+        } => next_cmd(config, count, peek, catalogue, registry),
         Command::Refs { args } => refs_cmd(&http, &config, &args),
         Command::CitedBy { args, since, sort } => citations(
             &http,
@@ -1572,6 +1599,30 @@ fn cite_docs(config: &config::Config, o: &CiteOptions) -> Result<bool, String> {
     Ok(true)
 }
 
+fn next_cmd(
+    mut config: config::Config,
+    count: u64,
+    peek: bool,
+    catalogue: Option<PathBuf>,
+    registry_path: Option<PathBuf>,
+) -> Result<bool, String> {
+    let cwd = std::env::current_dir().map_err(|e| format!("current directory: {e}"))?;
+    if let Some(path) = registry_path {
+        config.registry = config::normalize(&cwd.join(path));
+    }
+    if let Some(path) = catalogue {
+        config.catalogue = Some(config::normalize(&cwd.join(path)));
+    }
+    let result = next::next_numbers(&config, count, peek)?;
+    for notice in &result.notices {
+        eprintln!("papers: note: {notice}");
+    }
+    for n in result.numbers {
+        println!("{n}");
+    }
+    Ok(true)
+}
+
 fn seen(
     arxiv: &Client,
     config: &config::Config,
@@ -1579,7 +1630,10 @@ fn seen(
     title: Option<&str>,
     json: bool,
 ) -> Result<bool, String> {
-    let index = seen::Index::load(config)?;
+    let (index, notices) = seen::Index::load_with_worktrees(config)?;
+    for notice in &notices {
+        eprintln!("papers: note: {notice}");
+    }
     if !index.loaded {
         return Err(format!(
             "nothing to look in: no registry {} and no notes directory {}",
@@ -1594,7 +1648,8 @@ fn seen(
             ..seen::Query::default()
         },
     };
-    let hits = seen::lookup_or_resolve(&index, &query, arxiv)?;
+    let hits =
+        seen::suppress_redundant_worktree_hits(seen::lookup_or_resolve(&index, &query, arxiv)?);
     for h in &hits {
         if json {
             println!("{}", serde_json::to_string(h).expect("hits serialize"));
@@ -2664,9 +2719,10 @@ fn source_log_params(
     params
 }
 
-/// Output of a `refs` run, kept structured so tests can inspect stdout lines,
-/// stderr notices, and the summary line without capturing process stdio.
-struct RefsOutput {
+/// Output of a `refs` or `cited-by` run, kept structured so tests can inspect
+/// stdout lines, stderr notices, and the summary line without capturing
+/// process stdio.
+struct GraphOutput {
     notes: Vec<String>,
     lines: Vec<String>,
     summary: String,
@@ -2690,7 +2746,7 @@ fn run_refs(
     args: &RefsArgs,
     openalex_endpoint: Option<&str>,
     s2_paper: &str,
-) -> Result<RefsOutput, String> {
+) -> Result<GraphOutput, String> {
     let loaded_registry = registry::load(&config.registry)?;
     if args.key.is_some() && loaded_registry.is_none() {
         return Err(format!(
@@ -2825,13 +2881,9 @@ fn run_refs(
                                 render_api_refs(&ctx, links, notes, None)
                             }
                             graph::LinksResult::Empty(no) => match no.empty_reply {
-                                Some((src, work_id)) => render_api_refs(
+                                Some(reply) => render_api_refs(
                                     &ctx,
-                                    graph::Links {
-                                        source: src,
-                                        work: work_id,
-                                        page: (None, Vec::new()),
-                                    },
+                                    reply.into_links(),
                                     notes,
                                     Some(format!("local text fallback unavailable: {local_err}")),
                                 ),
@@ -2881,13 +2933,9 @@ fn run_refs(
                             }
                             Err(local_err) => {
                                 return match no.empty_reply {
-                                    Some((src, work_id)) => render_api_refs(
+                                    Some(reply) => render_api_refs(
                                         &ctx,
-                                        graph::Links {
-                                            source: src,
-                                            work: work_id,
-                                            page: (None, Vec::new()),
-                                        },
+                                        reply.into_links(),
                                         Vec::new(),
                                         Some(format!("local text fallback: {local_err}")),
                                     ),
@@ -2903,13 +2951,9 @@ fn run_refs(
                                 save its text with `papers read --key <key> --record` to read \
                                 references from local text)";
                     match no.empty_reply {
-                        Some((src, work_id)) => render_api_refs(
+                        Some(reply) => render_api_refs(
                             &ctx,
-                            graph::Links {
-                                source: src,
-                                work: work_id,
-                                page: (None, Vec::new()),
-                            },
+                            reply.into_links(),
                             Vec::new(),
                             Some(hint.to_owned()),
                         ),
@@ -3176,7 +3220,7 @@ fn render_api_refs(
     links: graph::Links,
     notes: Vec<String>,
     fallback_note: Option<String>,
-) -> Result<RefsOutput, String> {
+) -> Result<GraphOutput, String> {
     let (total, hits) = &links.page;
     let found: Vec<searchlog::Found> = hits.iter().map(sources::Hit::found).collect();
     let mut lines = Vec::with_capacity(hits.len());
@@ -3187,9 +3231,18 @@ fn render_api_refs(
         lines.push(hit_text(hit, &keys, ctx.out));
     }
     let total_str = total.map_or_else(String::new, |t| format!(" of {t}"));
-    let extra = fallback_note
-        .as_deref()
-        .map_or_else(String::new, |note| format!(" ({note})"));
+    let mut extras: Vec<&str> = Vec::new();
+    if let Some(note) = links.fallback_note.as_deref() {
+        extras.push(note);
+    }
+    if let Some(note) = fallback_note.as_deref() {
+        extras.push(note);
+    }
+    let extra = if extras.is_empty() {
+        String::new()
+    } else {
+        format!("; {}", extras.join("; "))
+    };
     let summary = format!(
         "papers: {} references{total_str} for {} from {}{extra}; {in_archive} already in the archive",
         hits.len(),
@@ -3207,7 +3260,7 @@ fn render_api_refs(
         let entry = searchlog::Entry::new(links.source, ctx.query, params, &found, ctx.index);
         searchlog::append(&ctx.config.search_log, &[entry])?;
     }
-    Ok(RefsOutput {
+    Ok(GraphOutput {
         notes,
         lines,
         summary,
@@ -3218,7 +3271,7 @@ fn render_local_refs(
     ctx: &RefsRenderCtx<'_>,
     mut local: LocalRefsResult,
     mut notes: Vec<String>,
-) -> Result<RefsOutput, String> {
+) -> Result<GraphOutput, String> {
     notes.append(&mut local.notes);
     let mut lines = Vec::with_capacity(local.items.len());
     let mut found = Vec::with_capacity(local.items.len());
@@ -3264,7 +3317,7 @@ fn render_local_refs(
         entry.seen.sort_by(|a, b| registry::key_order(a, b));
         searchlog::append(&ctx.config.search_log, &[entry])?;
     }
-    Ok(RefsOutput {
+    Ok(GraphOutput {
         notes,
         lines,
         summary,
@@ -3277,8 +3330,35 @@ fn citations(
     direction: graph::Direction,
     args: &GraphArgs,
 ) -> Result<bool, String> {
+    let out = run_citations(http, config, direction, args, None, graph::S2_PAPER)?;
+    for note in out.notes {
+        eprintln!("{note}");
+    }
+    for line in out.lines {
+        println!("{line}");
+    }
+    eprintln!("{}", out.summary);
+    Ok(true)
+}
+
+fn run_citations(
+    http: &Http,
+    config: &config::Config,
+    direction: graph::Direction,
+    args: &GraphArgs,
+    openalex_endpoint: Option<&str>,
+    s2_paper: &str,
+) -> Result<GraphOutput, String> {
     let work = graph::Work::parse(&args.reference)?;
-    let links = graph::links(http, &work, direction, args.source, args.max.into())?;
+    let links = graph::links_with(
+        http,
+        openalex_endpoint,
+        s2_paper,
+        &work,
+        direction,
+        args.source,
+        args.max.into(),
+    )?;
     let (total, hits) = &links.page;
     let index = seen::Index::load(config)?;
     let found: Vec<searchlog::Found> = hits.iter().map(sources::Hit::found).collect();
@@ -3287,15 +3367,20 @@ fn citations(
         json: args.json,
         log: !args.no_log,
     };
+    let mut lines = Vec::with_capacity(hits.len());
     let mut in_archive = 0;
     for (hit, f) in hits.iter().zip(&found) {
         let keys = searchlog::seen_keys(&index, f);
         in_archive += usize::from(!keys.is_empty());
-        println!("{}", hit_text(hit, &keys, out));
+        lines.push(hit_text(hit, &keys, out));
     }
     let total = total.map_or_else(String::new, |t| format!(" of {t}"));
-    eprintln!(
-        "papers: {} {}{total} for {} from {}; {in_archive} already in the archive",
+    let extra = links
+        .fallback_note
+        .as_deref()
+        .map_or_else(String::new, |note| format!("; {note}"));
+    let summary = format!(
+        "papers: {} {}{total} for {} from {}{extra}; {in_archive} already in the archive",
         hits.len(),
         match direction {
             graph::Direction::Refs => "references",
@@ -3310,7 +3395,11 @@ fn citations(
         let entry = searchlog::Entry::new(links.source, &args.reference, params, &found, &index);
         searchlog::append(&config.search_log, &[entry])?;
     }
-    Ok(true)
+    Ok(GraphOutput {
+        notes: Vec::new(),
+        lines,
+        summary,
+    })
 }
 
 /// The search-log `params` of a `refs` or `cited-by` lookup.
@@ -5126,7 +5215,7 @@ fn verify(http: &Http, config: &config::Config, o: &VerifyOptions) -> Result<boo
         counts.join(", ")
     );
     if o.record && registry.is_some() {
-        let today = jiff::Zoned::now().date().to_string();
+        let today = jiff::ZonedDateTime::now().date().to_string();
         let results: HashMap<&str, registry::Verified> = subjects
             .iter()
             .zip(&outcomes)
@@ -5312,7 +5401,7 @@ fn write_stub(
     let template_path = &config.template;
     let template = std::fs::read_to_string(template_path)
         .map_err(|e| format!("template {}: {e}", template_path.display()))?;
-    let added = jiff::Zoned::now().date().to_string();
+    let added = jiff::ZonedDateTime::now().date().to_string();
     let note = notes::stub_fields(fields, &template, &added)?;
     if !write {
         print!("{note}");
@@ -6007,6 +6096,213 @@ mod tests {
         assert_eq!(meta_out.lines.len(), 1);
         assert!(meta_out.lines[0].contains("openalex:W99"));
         assert!(meta_out.summary.contains("from openalex"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refs_and_cited_by_exit_zero_on_true_zero_and_name_skipped_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "papers-refs-citedby-true-zero-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("research.toml"),
+            "[papers]\nregistry = \"refs.jsonl\"\nsearch_log = \"search.jsonl\"\n",
+        )
+        .unwrap();
+        let mut reg_only = registry::Reference::new("chen-2012".into());
+        reg_only.ids.openalex = Some("W2345273518".into());
+        registry::save(&dir.join("refs.jsonl"), &mut [reg_only]).unwrap();
+        let config = config::Config::load(Some(&dir.join("research.toml")), &dir).unwrap();
+
+        let ok = |body: &str| http::response("200 OK", &["Content-Type: application/json"], body);
+        let oa_zero_no_doi = r#"{"id":"https://openalex.org/W2345273518","doi":null,"title":"Chen 2012","publication_year":2012,"cited_by_count":0,"referenced_works":[]}"#;
+        let oa_empty_list = r#"{"meta":{"count":0},"results":[]}"#;
+
+        // 1. `papers refs W2345273518` (registered without local text, 0 OA refs, no DOI)
+        //    succeeds (exit 0) and says Semantic Scholar was not tried.
+        let (base, server) = http::serve(vec![ok(oa_zero_no_doi)]);
+        let refs_out = run_refs(
+            &Http::new(),
+            &config,
+            &RefsArgs {
+                reference: Some("W2345273518".into()),
+                key: None,
+                source: graph::RefsSource::Auto,
+                max: 50,
+                no_log: false,
+                json: false,
+            },
+            Some(&format!("{base}/works")),
+            "http://127.0.0.1:9/unused",
+        )
+        .unwrap();
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert!(refs_out.lines.is_empty());
+        assert!(
+            refs_out
+                .summary
+                .contains("0 references of 0 for W2345273518 from openalex")
+                && refs_out
+                    .summary
+                    .contains("Semantic Scholar not tried: no DOI or arXiv id")
+                && refs_out.summary.contains("local text fallback"),
+            "{}",
+            refs_out.summary
+        );
+        assert_eq!(exit_code(Ok(true)), ExitCode::SUCCESS);
+
+        // 2. `papers refs --key chen-2012` (no local text, falls back to OpenAlex W2345273518,
+        //    0 refs, no DOI) also exits 0 and names Semantic Scholar not tried.
+        let (base, server) = http::serve(vec![ok(oa_zero_no_doi)]);
+        let key_out = run_refs(
+            &Http::new(),
+            &config,
+            &RefsArgs {
+                reference: None,
+                key: Some("chen-2012".into()),
+                source: graph::RefsSource::Auto,
+                max: 50,
+                no_log: true,
+                json: true,
+            },
+            Some(&format!("{base}/works")),
+            "http://127.0.0.1:9/unused",
+        )
+        .unwrap();
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert!(key_out.lines.is_empty());
+        assert!(
+            key_out
+                .summary
+                .contains("0 references of 0 for W2345273518 from openalex")
+                && key_out
+                    .summary
+                    .contains("Semantic Scholar not tried: no DOI or arXiv id"),
+            "{}",
+            key_out.summary
+        );
+
+        // 3. Unregistered OpenAlex work with 0 refs and no DOI also exits 0.
+        let oa_unreg = r#"{"id":"https://openalex.org/W2345273519","doi":null,"title":"Unreg","publication_year":2012,"cited_by_count":0,"referenced_works":[]}"#;
+        let (base, server) = http::serve(vec![ok(oa_unreg)]);
+        let unreg_out = run_refs(
+            &Http::new(),
+            &config,
+            &RefsArgs {
+                reference: Some("W2345273519".into()),
+                key: None,
+                source: graph::RefsSource::Auto,
+                max: 50,
+                no_log: true,
+                json: false,
+            },
+            Some(&format!("{base}/works")),
+            "http://127.0.0.1:9/unused",
+        )
+        .unwrap();
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert!(unreg_out.lines.is_empty());
+        assert!(
+            unreg_out
+                .summary
+                .contains("0 references of 0 for W2345273519 from openalex")
+                && unreg_out
+                    .summary
+                    .contains("Semantic Scholar not tried: no DOI or arXiv id")
+                && unreg_out.summary.contains("no registered local text"),
+            "{}",
+            unreg_out.summary
+        );
+
+        // 4. `papers cited-by W2345273518` (0 citing works, no DOI) exits 0 and
+        //    says Semantic Scholar was not tried.
+        let (base, server) = http::serve(vec![ok(oa_zero_no_doi), ok(oa_empty_list)]);
+        let cited_out = run_citations(
+            &Http::new(),
+            &config,
+            graph::Direction::CitedBy(graph::CitedByOptions::default()),
+            &GraphArgs {
+                reference: "W2345273518".into(),
+                source: graph::GraphSource::Auto,
+                max: 50,
+                no_log: false,
+                json: false,
+            },
+            Some(&format!("{base}/works")),
+            "http://127.0.0.1:9/unused",
+        )
+        .unwrap();
+        assert_eq!(server.join().unwrap().len(), 2);
+        assert!(cited_out.lines.is_empty());
+        assert!(
+            cited_out
+                .summary
+                .contains("0 citing works of 0 for W2345273518 from openalex")
+                && cited_out
+                    .summary
+                    .contains("Semantic Scholar not tried: no DOI or arXiv id"),
+            "{}",
+            cited_out.summary
+        );
+
+        // Both runs logged to search.jsonl with source "openalex" and 0 results.
+        let log = std::fs::read_to_string(dir.join("search.jsonl")).unwrap();
+        let entries: Vec<serde_json::Value> = log
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["source"], "openalex");
+        assert_eq!(entries[0]["params"]["command"], "refs");
+        assert_eq!(entries[0]["params"]["total"], 0);
+        assert_eq!(entries[1]["source"], "openalex");
+        assert_eq!(entries[1]["params"]["command"], "cited-by");
+        assert_eq!(entries[1]["params"]["total"], 0);
+
+        // 5. Failed request (HTTP 400) still returns Err -> exit 2 for both commands.
+        let (base, server) = http::serve(vec![http::response("400 Bad Request", &[], "")]);
+        let err = run_refs(
+            &Http::new(),
+            &config,
+            &RefsArgs {
+                reference: Some("W2345273518".into()),
+                key: None,
+                source: graph::RefsSource::Auto,
+                max: 50,
+                no_log: true,
+                json: false,
+            },
+            Some(&format!("{base}/works")),
+            "http://127.0.0.1:9/unused",
+        )
+        .err()
+        .unwrap();
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert_eq!(exit_code(Err(err)), ExitCode::from(2));
+
+        let (base, server) = http::serve(vec![http::response("400 Bad Request", &[], "")]);
+        let err = run_citations(
+            &Http::new(),
+            &config,
+            graph::Direction::CitedBy(graph::CitedByOptions::default()),
+            &GraphArgs {
+                reference: "W2345273518".into(),
+                source: graph::GraphSource::Auto,
+                max: 50,
+                no_log: true,
+                json: false,
+            },
+            Some(&format!("{base}/works")),
+            "http://127.0.0.1:9/unused",
+        )
+        .err()
+        .unwrap();
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert_eq!(exit_code(Err(err)), ExitCode::from(2));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

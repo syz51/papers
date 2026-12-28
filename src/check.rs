@@ -8,10 +8,13 @@
 //! | `duplicate-chain` | warn | `duplicate_of` names a key that is itself a duplicate |
 //! | `verified-mismatch` | warn | `verify --record` found the entry's metadata differs from its index, or not there |
 //! | `malformed-doi` | warn | a `doi` that does not parse, or that ends in a character other than an ASCII letter, an ASCII digit or `)` |
+//! | `year-id-mismatch` | warn | the entry's `year` differs widely from the year embedded in its DOI or arXiv id |
 //! | `no-identifier` | warn | no DOI, arXiv id, or URL |
 //! | `malformed-date` | error (warn for reported dates) | an access, reported, `checked` or `verified.at` date that is not a calendar date |
 //! | `invalid-value` | error | `type`, `depth` or `verified.status` outside the `rf.reference/1` vocabulary, or `ids.openalex` that is no work id |
 //! | `key-mismatch` | error | the heading number and the `[N]` entry number differ |
+//! | `worktree-duplicate-doi`, `worktree-duplicate-arxiv` | warn | another git worktree already registered the same DOI or arXiv id under a different key |
+//! | `worktree-key-conflict` | warn | another git worktree uses the same key for a different title |
 //! | plus the parser's `entry-unnumbered`, `entry-missing`, `duplicate-key`, `duplicate-annotation-conflict`, `ambiguous-id`, `authors-unparsed`, `frontmatter-invalid`, `depth-invalid`, `depth-unparsed`, `depth-missing` |
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,7 +26,8 @@ use crate::finding::{Finding, Severity};
 use crate::id::ArxivId;
 use crate::refs::{Doi, Ref};
 use crate::registry::{DEPTHS, Reference, TYPES, VERIFIED_STATUSES, key_order};
-use crate::text::{normalize_url, title_author_key};
+use crate::text::{self, normalize_url, title_author_key};
+use crate::worktree::OtherRegistry;
 
 /// Turns parse issues into findings located in their files.
 pub fn issue_findings(issues: &[Issue]) -> Vec<Finding> {
@@ -243,8 +247,179 @@ pub fn check_with_lines(records: &[Reference], lines: &BTreeMap<String, usize>) 
                 lines,
             ));
         }
+        if let Some(f) = year_id_mismatch(r) {
+            out.push(with_source(f, r, lines));
+        }
     }
     out
+}
+
+/// Year encoded in a canonical versionless arXiv id (`YYMM.NNNN(N)` or
+/// `archive/YYMMNNN`).
+fn arxiv_year(id: &str) -> Option<i64> {
+    if let Some((yymm, _)) = id.split_once('.') {
+        let yy: i64 = yymm.get(..2)?.parse().ok()?;
+        Some(2000 + yy)
+    } else if let Some((_, num)) = id.split_once('/') {
+        let yy: i64 = num.get(..2)?.parse().ok()?;
+        Some(if yy >= 91 { 1900 + yy } else { 2000 + yy })
+    } else {
+        None
+    }
+}
+
+/// True when `bytes` is a 9-byte ISSN (`NNNN-NNNC`) with a valid Mod-11 check digit.
+fn is_issn(bytes: &[u8]) -> bool {
+    if bytes.len() != 9 || bytes[4] != b'-' {
+        return false;
+    }
+    let mut sum: u32 = 0;
+    for (idx, weight) in [0, 1, 2, 3, 5, 6, 7].into_iter().zip((2..=8).rev()) {
+        if !bytes[idx].is_ascii_digit() {
+            return false;
+        }
+        sum += weight * u32::from(bytes[idx] - b'0');
+    }
+    let check = match bytes[8] {
+        b'0'..=b'9' => u32::from(bytes[8] - b'0'),
+        b'x' | b'X' => 10,
+        _ => return false,
+    };
+    (sum + check).is_multiple_of(11)
+}
+
+/// End index of an ISBN-13 (`978-…` or `979-…`, 5 hyphen-separated digit groups)
+/// starting at `bytes[pos]`, if present.
+fn isbn13_end(bytes: &[u8], pos: usize) -> Option<usize> {
+    if pos > 0 && bytes[pos - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    let rest = bytes.get(pos..)?;
+    if !(rest.starts_with(b"978-") || rest.starts_with(b"979-")) {
+        return None;
+    }
+    let mut cur = pos + 3;
+    let mut total_digits = 3usize;
+    for _ in 0..4 {
+        if bytes.get(cur) != Some(&b'-') {
+            return None;
+        }
+        cur += 1;
+        let start = cur;
+        while cur < bytes.len() && bytes[cur].is_ascii_digit() {
+            cur += 1;
+        }
+        if cur == start {
+            return None;
+        }
+        total_digits += cur - start;
+    }
+    (total_digits == 13).then_some(cur)
+}
+
+/// Plausible 4-digit years (1900–2099) embedded in a DOI suffix, ignoring
+/// ISBN-13 prefixes, valid-checksum ISSNs, letter-attached ids (such as
+/// `w1956`), and bare trailing record numbers (such as `zenodo.1956`).
+fn doi_years(doi: &str) -> Vec<i64> {
+    let Some((_, suffix)) = doi.split_once('/') else {
+        return Vec::new();
+    };
+    let bytes = suffix.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = isbn13_end(bytes, i) {
+            i = end;
+            continue;
+        }
+        if (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && i + 9 <= bytes.len()
+            && is_issn(&bytes[i..i + 9])
+            && (i + 9 == bytes.len() || !bytes[i + 9].is_ascii_alphanumeric())
+        {
+            i += 9;
+            continue;
+        }
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let right_ok = i < bytes.len()
+                && !bytes[i].is_ascii_alphanumeric()
+                && (bytes[i] == b')' || bytes[i + 1..].iter().any(u8::is_ascii_alphanumeric));
+            if i - start == 4 && left_ok && right_ok {
+                let y: i64 = suffix[start..i].parse().unwrap_or_default();
+                if (1900..=2099).contains(&y) && !out.contains(&y) {
+                    out.push(y);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Warns when `r.year` differs widely from the year embedded in the entry's
+/// DOI (`|year - doi_year| > 10`) or arXiv id (`year < arxiv_year - 10` or
+/// `year > arxiv_year + 15`, allowing multi-year preprint revisions and
+/// journal publication after an initial arXiv posting).
+fn year_id_mismatch(r: &Reference) -> Option<Finding> {
+    const DOI_MAX_GAP: i64 = 10;
+    const ARXIV_MAX_BEFORE: i64 = 10;
+    const ARXIV_MAX_AFTER: i64 = 15;
+
+    let year = r.year?;
+    if let Some(doi) = entry_doi(r) {
+        let years = doi_years(&doi);
+        if !years.is_empty() {
+            if years.iter().all(|&dy| (year - dy).abs() > DOI_MAX_GAP) {
+                let id_year = *years
+                    .iter()
+                    .min_by_key(|&&dy| (year - dy).abs())
+                    .expect("non-empty");
+                return Some(
+                    Finding::new(
+                        "year-id-mismatch",
+                        Severity::Warn,
+                        r.key.clone(),
+                        format!("year {year} differs widely from DOI {doi} (year {id_year})"),
+                    )
+                    .data(json!({
+                        "year": year,
+                        "id_year": id_year,
+                        "id": doi,
+                        "source": "doi",
+                    })),
+                );
+            }
+            // The DOI embeds a year consistent with `r.year`; do not flag an
+            // older arXiv preprint id on the same record.
+            return None;
+        }
+    }
+    if let Some(arxiv) = entry_arxiv(r)
+        && let Some(id_year) = arxiv_year(&arxiv)
+        && (year < id_year - ARXIV_MAX_BEFORE || year > id_year + ARXIV_MAX_AFTER)
+    {
+        return Some(
+            Finding::new(
+                "year-id-mismatch",
+                Severity::Warn,
+                r.key.clone(),
+                format!("year {year} differs widely from arXiv id {arxiv} (year {id_year})"),
+            )
+            .data(json!({
+                "year": year,
+                "id_year": id_year,
+                "id": arxiv,
+                "source": "arxiv",
+            })),
+        );
+    }
+    None
 }
 
 /// `duplicate_of` links followed from each key: a cycle once per cycle, at
@@ -396,6 +571,160 @@ fn duplicate_finding(
         }
     }
     f
+}
+
+/// Checks `records` against registries from other git worktrees, reporting:
+/// - `worktree-duplicate-doi`: a DOI already registered under another key in another worktree;
+/// - `worktree-duplicate-arxiv`: an arXiv id already registered under another key in another worktree;
+/// - `worktree-key-conflict`: a key that another worktree uses for a different normalized title.
+pub fn check_other_worktrees(
+    records: &[Reference],
+    lines: &BTreeMap<String, usize>,
+    others: &[OtherRegistry],
+) -> Vec<Finding> {
+    if others.is_empty() || records.is_empty() {
+        return Vec::new();
+    }
+    let mut local_doi_keys: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+    let mut local_arxiv_keys: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+    for r in records {
+        if let Some(doi) = entry_doi(r) {
+            local_doi_keys.entry(doi).or_default().insert(&r.key);
+        }
+        if let Some(arxiv) = entry_arxiv(r) {
+            local_arxiv_keys.entry(arxiv).or_default().insert(&r.key);
+        }
+    }
+
+    let mut out = Vec::new();
+    for other in others {
+        let other_path = other.path.display().to_string();
+        let other_by_key: BTreeMap<&str, &Reference> =
+            other.records.iter().map(|o| (o.key.as_str(), o)).collect();
+        let mut other_by_doi: BTreeMap<String, Vec<&Reference>> = BTreeMap::new();
+        let mut other_by_arxiv: BTreeMap<String, Vec<&Reference>> = BTreeMap::new();
+        for o in &other.records {
+            if let Some(doi) = entry_doi(o) {
+                other_by_doi.entry(doi).or_default().push(o);
+            }
+            if let Some(arxiv) = entry_arxiv(o) {
+                other_by_arxiv.entry(arxiv).or_default().push(o);
+            }
+        }
+
+        for r in records {
+            // 1. Key used for a different title in the other worktree.
+            if let Some(o) = other_by_key.get(r.key.as_str())
+                && let (Some(lt), Some(ot)) = (r.title.as_deref(), o.title.as_deref())
+            {
+                let lk = text::key(lt);
+                let ok = text::key(ot);
+                if !lk.is_empty() && !ok.is_empty() && lk != ok {
+                    let f = Finding::new(
+                        "worktree-key-conflict",
+                        Severity::Warn,
+                        r.key.clone(),
+                        format!(
+                            "key {} has title {lt:?} here, but worktree {} uses it for {ot:?}",
+                            r.key, other.branch
+                        ),
+                    )
+                    .data(json!({
+                        "key": r.key,
+                        "branch": other.branch,
+                        "title": lt,
+                        "other_title": ot,
+                    }))
+                    .evidence(
+                        &other_path,
+                        format!("worktree {} (key {})", other.branch, o.key),
+                    );
+                    out.push(with_source(f, r, lines));
+                }
+            }
+
+            // 2. DOI registered under a different key in the other worktree.
+            if let Some(doi) = entry_doi(r)
+                && let Some(matches) = other_by_doi.get(&doi)
+            {
+                for o in matches {
+                    if o.key == r.key
+                        || r.duplicate_of.as_deref() == Some(o.key.as_str())
+                        || o.duplicate_of.as_deref() == Some(r.key.as_str())
+                        || local_doi_keys
+                            .get(&doi)
+                            .is_some_and(|ks| ks.contains(o.key.as_str()))
+                    {
+                        continue;
+                    }
+                    let f = Finding::new(
+                        "worktree-duplicate-doi",
+                        Severity::Warn,
+                        r.key.clone(),
+                        format!(
+                            "DOI {doi} is also registered as key {} in worktree {}",
+                            o.key, other.branch
+                        ),
+                    )
+                    .data(json!({
+                        "key": r.key,
+                        "other_key": o.key,
+                        "branch": other.branch,
+                        "value": doi,
+                    }))
+                    .evidence(
+                        &other_path,
+                        format!("worktree {} (key {})", other.branch, o.key),
+                    );
+                    out.push(with_source(f, r, lines));
+                }
+            }
+
+            // 3. arXiv id registered under a different key in the other worktree.
+            if let Some(arxiv) = entry_arxiv(r)
+                && let Some(matches) = other_by_arxiv.get(&arxiv)
+            {
+                for o in matches {
+                    if o.key == r.key
+                        || r.duplicate_of.as_deref() == Some(o.key.as_str())
+                        || o.duplicate_of.as_deref() == Some(r.key.as_str())
+                        || local_arxiv_keys
+                            .get(&arxiv)
+                            .is_some_and(|ks| ks.contains(o.key.as_str()))
+                    {
+                        continue;
+                    }
+                    let f = Finding::new(
+                        "worktree-duplicate-arxiv",
+                        Severity::Warn,
+                        r.key.clone(),
+                        format!(
+                            "arXiv id {arxiv} is also registered as key {} in worktree {}",
+                            o.key, other.branch
+                        ),
+                    )
+                    .data(json!({
+                        "key": r.key,
+                        "other_key": o.key,
+                        "branch": other.branch,
+                        "value": arxiv,
+                    }))
+                    .evidence(
+                        &other_path,
+                        format!("worktree {} (key {})", other.branch, o.key),
+                    );
+                    out.push(with_source(f, r, lines));
+                }
+            }
+        }
+    }
+
+    out.sort_by(|a, b| {
+        key_order(&a.subject, &b.subject)
+            .then_with(|| a.rule.cmp(b.rule))
+            .then_with(|| a.message.cmp(&b.message))
+    });
+    out
 }
 
 #[cfg(test)]
@@ -680,5 +1009,138 @@ mod tests {
         let lines = BTreeMap::from([("42".to_owned(), 117)]);
         let with_lines = check_with_lines(&[r], &lines);
         assert_eq!(with_lines[0].evidence[0].locator, "line 117");
+    }
+
+    #[test]
+    fn check_other_worktrees_flags_conflicts_and_ignores_shared_entries() {
+        let mut shared_local = rec("1");
+        shared_local.title = Some("Shared: A Study".into());
+        shared_local.ids.doi = Some("10.1234/shared.1".into());
+
+        // Punctuation-only title difference on same key is not a conflict.
+        let mut shared_other = rec("1");
+        shared_other.title = Some("shared — a study".into());
+        shared_other.ids.doi = Some("10.1234/shared.1".into());
+
+        // Same key, different title -> worktree-key-conflict.
+        let mut clash_local = rec("11");
+        clash_local.title = Some("HoH: Hierarchical History".into());
+        clash_local.ids.arxiv = Some("2503.04800".into());
+
+        let mut clash_other = rec("11");
+        clash_other.title = Some("FRESCO: Fast Retrieval".into());
+        clash_other.ids.arxiv = Some("2604.14227".into());
+
+        // Duplicate arXiv id under a different key -> worktree-duplicate-arxiv.
+        let mut dup_arxiv_local = rec("12");
+        dup_arxiv_local.title = Some("FRESCO: Fast Retrieval".into());
+        dup_arxiv_local.ids.url = Some("https://arxiv.org/abs/2604.14227v2".into());
+
+        // Duplicate DOI under a different key -> worktree-duplicate-doi.
+        let mut dup_doi_other = rec("13");
+        dup_doi_other.title = Some("Alpha Study".into());
+        dup_doi_other.ids.doi = Some("10.5555/alpha.1".into());
+
+        let mut dup_doi_local = rec("14");
+        dup_doi_local.title = Some("Alpha Study".into());
+        dup_doi_local.ids.url = Some("https://doi.org/10.5555/ALPHA.1".into());
+
+        // Annotated duplicate pointing to other key is skipped.
+        let mut annotated_local = rec("15");
+        annotated_local.ids.doi = Some("10.5555/alpha.1".into());
+        annotated_local.duplicate_of = Some("13".into());
+
+        let others = [OtherRegistry {
+            branch: "task/peer".into(),
+            path: std::path::PathBuf::from("/wt/docs/references.jsonl"),
+            records: vec![shared_other, clash_other, dup_doi_other],
+        }];
+        let found = check_other_worktrees(
+            &[
+                shared_local,
+                clash_local,
+                dup_arxiv_local,
+                dup_doi_local,
+                annotated_local,
+            ],
+            &BTreeMap::new(),
+            &others,
+        );
+        let got = rules(&found);
+        assert_eq!(
+            got,
+            [
+                ("worktree-key-conflict", Severity::Warn, "11"),
+                ("worktree-duplicate-arxiv", Severity::Warn, "12"),
+                ("worktree-duplicate-doi", Severity::Warn, "14"),
+            ],
+            "{found:#?}"
+        );
+        for f in &found {
+            assert_eq!(f.data.as_ref().unwrap()["branch"], "task/peer");
+        }
+    }
+
+    #[test]
+    fn flags_year_differing_widely_from_doi_or_arxiv_id() {
+        let mut bad_doi = rec("1");
+        bad_doi.year = Some(1956);
+        bad_doi.ids.doi = Some("10.18653/v1/2026.acl-industry.133".into());
+
+        let mut bad_arxiv = rec("2");
+        bad_arxiv.year = Some(1956);
+        bad_arxiv.ids.arxiv = Some("2601.00001".into());
+
+        let mut ok_doi = rec("3");
+        ok_doi.year = Some(2026);
+        ok_doi.ids.doi = Some("10.18653/v1/2026.acl-industry.134".into());
+
+        // Preprint revised/published 11 years later on arXiv is normal.
+        let mut revised_arxiv = rec("4");
+        revised_arxiv.year = Some(2018);
+        revised_arxiv.ids.arxiv = Some("0706.2552".into());
+
+        // Wiley ISSN (1911-3846) inside DOI is ignored; year 2011 matches 2012.
+        let mut issn_doi = rec("5");
+        issn_doi.year = Some(2012);
+        issn_doi.ids.doi = Some("10.1111/j.1911-3846.2011.01130.x".into());
+
+        // Springer ISBN-13 and bare trailing numeric record ids are ignored.
+        let mut isbn_doi = rec("6");
+        isbn_doi.year = Some(2025);
+        isbn_doi.ids.doi = Some("10.1007/978-0-1234-1956-1_2".into());
+
+        let mut zenodo_doi = rec("7");
+        zenodo_doi.year = Some(2025);
+        zenodo_doi.ids.doi = Some("10.5281/zenodo.1956".into());
+
+        // Old-style arXiv id (hep-th/9901001 -> 1999) with bad year 1956.
+        let mut old_arxiv = rec("8");
+        old_arxiv.year = Some(1956);
+        old_arxiv.ids.arxiv = Some("hep-th/9901001".into());
+
+        let found = check(&[
+            bad_doi,
+            bad_arxiv,
+            ok_doi,
+            revised_arxiv,
+            issn_doi,
+            isbn_doi,
+            zenodo_doi,
+            old_arxiv,
+        ]);
+        let got: Vec<_> = rules(&found)
+            .into_iter()
+            .filter(|g| g.0 == "year-id-mismatch")
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("year-id-mismatch", Severity::Warn, "1"),
+                ("year-id-mismatch", Severity::Warn, "2"),
+                ("year-id-mismatch", Severity::Warn, "8"),
+            ],
+            "{found:#?}"
+        );
     }
 }

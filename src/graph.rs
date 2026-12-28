@@ -120,10 +120,34 @@ pub struct Links {
     /// The work as the source names it (`W123`, `ARXIV:…`).
     pub work: String,
     pub page: Page,
+    /// Optional note explaining why a fallback source was not tried or had no record.
+    pub fallback_note: Option<String>,
+}
+
+/// An authoritative 0-results reply from a source that answered 200, kept so
+/// callers without a local fallback can still report the 0-results response
+/// cleanly and exit 0.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmptyReply {
+    pub source: &'static str,
+    pub work: String,
+    pub total: Option<u64>,
+    pub fallback_note: Option<String>,
+}
+
+impl EmptyReply {
+    pub fn into_links(self) -> Links {
+        Links {
+            source: self.source,
+            work: self.work,
+            page: (self.total, Vec::new()),
+            fallback_note: self.fallback_note,
+        }
+    }
 }
 
 /// Outcome of an `Auto` API lookup when neither OpenAlex nor Semantic Scholar
-/// had references for the work (as opposed to an HTTP or parse error).
+/// had links for the work (as opposed to an HTTP or parse error).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoApiLinks {
     pub reason: String,
@@ -131,10 +155,10 @@ pub struct NoApiLinks {
     pub openalex: Option<String>,
     /// DOI discovered from OpenAlex during lookup, if any.
     pub doi: Option<String>,
-    /// Set when the last API answered 200 with an empty list, rather than 404
-    /// or missing S2 id, so callers without a local fallback can still report
-    /// the 0-results response cleanly.
-    pub empty_reply: Option<(&'static str, String)>,
+    /// Set when a source answered 200 with an empty list, rather than all
+    /// sources returning 404 or failing, so callers without a local fallback
+    /// can report the 0-results response cleanly and exit 0.
+    pub empty_reply: Option<EmptyReply>,
 }
 
 /// Result of [`links_checked`]: either API hits or an API-empty outcome that
@@ -144,17 +168,7 @@ pub enum LinksResult {
     Empty(NoApiLinks),
 }
 
-pub fn links(
-    http: &Http,
-    work: &Work,
-    direction: Direction,
-    source: GraphSource,
-    max: usize,
-) -> Result<Links, String> {
-    links_with(http, None, S2_PAPER, work, direction, source, max)
-}
-
-fn links_with(
+pub(crate) fn links_with(
     http: &Http,
     openalex_endpoint: Option<&str>,
     s2_paper: &str,
@@ -174,11 +188,7 @@ fn links_with(
     )? {
         LinksResult::Found(links) => Ok(links),
         LinksResult::Empty(no) => match no.empty_reply {
-            Some((src, id)) => Ok(Links {
-                source: src,
-                work: id,
-                page: (None, Vec::new()),
-            }),
+            Some(reply) => Ok(reply.into_links()),
             None => Err(no.reason),
         },
     }
@@ -202,6 +212,7 @@ pub(crate) fn links_checked_with(
         Work::Ref(Ref::Doi(doi)) => Some(doi.as_str().to_owned()),
         _ => None,
     };
+    let mut oa_empty: Option<(String, Option<u64>)> = None;
     if source != GraphSource::S2 {
         #[cfg(test)]
         let client = match openalex_endpoint {
@@ -233,51 +244,76 @@ pub(crate) fn links_checked_with(
                 }
                 let page = openalex_links(&client, &w, direction, max)?;
                 // When `--since` filtered a work that OpenAlex already knows has
-                // citations (or has no S2 identifier), 0 matches is a real empty
-                // filtered result rather than missing links in OpenAlex.
+                // citations, 0 matches is a real empty filtered result rather
+                // than missing links in OpenAlex.
                 let filtered_empty = matches!(direction, Direction::CitedBy(opts) if opts.since.is_some())
-                    && (w.cited_by_count.is_some_and(|n| n > 0) || s2_id.is_none());
+                    && w.cited_by_count.is_some_and(|n| n > 0);
                 if !page.1.is_empty() || source == GraphSource::Openalex || filtered_empty {
                     return Ok(LinksResult::Found(Links {
                         source: "openalex",
                         work: w.id,
                         page,
+                        fallback_note: None,
                     }));
                 }
-                eprintln!(
-                    "papers: OpenAlex lists no {} for {}; trying Semantic Scholar",
-                    what(direction),
-                    w.id
-                );
+                oa_empty = Some((w.id.clone(), page.0));
+                if s2_id.is_some() {
+                    eprintln!(
+                        "papers: OpenAlex lists no {} for {}; trying Semantic Scholar",
+                        what(direction),
+                        w.id
+                    );
+                }
             }
             None if source == GraphSource::Openalex => {
                 return Err("OpenAlex has no record of this work".to_owned());
             }
             None => {
-                eprintln!("papers: OpenAlex has no record of this work; trying Semantic Scholar")
+                if s2_id.is_some() {
+                    eprintln!(
+                        "papers: OpenAlex has no record of this work; trying Semantic Scholar"
+                    );
+                }
             }
         }
     }
     let Some(id) = s2_id else {
-        let reason = "Semantic Scholar needs a DOI or arXiv id for this work".to_owned();
+        let reason = if oa_empty.is_none() && source == GraphSource::Auto {
+            "OpenAlex has no record of this work; Semantic Scholar needs a DOI or arXiv id for this work"
+                .to_owned()
+        } else {
+            "Semantic Scholar needs a DOI or arXiv id for this work".to_owned()
+        };
+        let empty_reply = oa_empty.map(|(work, total)| EmptyReply {
+            source: "openalex",
+            work,
+            total,
+            fallback_note: Some("Semantic Scholar not tried: no DOI or arXiv id".to_owned()),
+        });
         return match source {
             GraphSource::Auto => Ok(LinksResult::Empty(NoApiLinks {
                 reason,
                 openalex: oa_id,
                 doi: oa_doi,
-                empty_reply: None,
+                empty_reply,
             })),
             _ => Err(reason),
         };
     };
     let Some(page) = s2_links_at(http, s2_paper, &id, direction, max)? else {
         let reason = format!("Semantic Scholar has no paper {id}");
+        let empty_reply = oa_empty.map(|(work, total)| EmptyReply {
+            source: "openalex",
+            work,
+            total,
+            fallback_note: Some(reason.clone()),
+        });
         return match source {
             GraphSource::Auto => Ok(LinksResult::Empty(NoApiLinks {
                 reason,
                 openalex: oa_id,
                 doi: oa_doi,
-                empty_reply: None,
+                empty_reply,
             })),
             _ => Err(reason),
         };
@@ -287,13 +323,19 @@ pub(crate) fn links_checked_with(
             reason: format!("Semantic Scholar lists no references for {id}"),
             openalex: oa_id,
             doi: oa_doi,
-            empty_reply: Some(("s2", id)),
+            empty_reply: Some(EmptyReply {
+                source: "s2",
+                work: id,
+                total: None,
+                fallback_note: None,
+            }),
         }));
     }
     Ok(LinksResult::Found(Links {
         source: "s2",
         work: id,
         page,
+        fallback_note: None,
     }))
 }
 
@@ -884,5 +926,210 @@ mod tests {
         assert_eq!(got.page.1.len(), 1);
         assert_eq!(got.page.1[0].id, "s2:b");
         assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn openalex_true_zero_without_s2_id_succeeds_for_refs_and_cited_by() {
+        let ok = |body: &str| http::response("200 OK", &["Content-Type: application/json"], body);
+        let oa_no_doi = r#"{"id":"https://openalex.org/W2345273518","doi":null,"title":"Chen 2012","publication_year":2012,"cited_by_count":0,"referenced_works":[]}"#;
+
+        // 1. refs: OpenAlex returns 0 references, no DOI -> LinksResult::Empty
+        //    with OpenAlex EmptyReply noting Semantic Scholar was not tried.
+        let (base, server) = http::serve(vec![ok(oa_no_doi)]);
+        let work = Work::OpenAlex("W2345273518".into());
+        let checked = links_checked_with(
+            &Http::new(),
+            Some(&format!("{base}/works")),
+            "http://127.0.0.1:9/unused",
+            &work,
+            Direction::Refs,
+            GraphSource::Auto,
+            50,
+        )
+        .unwrap();
+        assert_eq!(server.join().unwrap().len(), 1);
+        match checked {
+            LinksResult::Empty(no) => {
+                assert_eq!(no.openalex.as_deref(), Some("W2345273518"));
+                assert_eq!(no.doi, None);
+                assert_eq!(
+                    no.empty_reply,
+                    Some(EmptyReply {
+                        source: "openalex",
+                        work: "W2345273518".into(),
+                        total: Some(0),
+                        fallback_note: Some(
+                            "Semantic Scholar not tried: no DOI or arXiv id".into()
+                        ),
+                    })
+                );
+            }
+            LinksResult::Found(_) => panic!("expected Empty so refs can still try local text"),
+        }
+
+        // 2. unfiltered cited-by: OpenAlex returns 0 citing works, no DOI -> Ok(Links).
+        let (base, server) = http::serve(vec![ok(oa_no_doi), ok(&oa_list_json(0, &[]))]);
+        let got = links_with(
+            &Http::new(),
+            Some(&format!("{base}/works")),
+            "http://127.0.0.1:9/unused",
+            &work,
+            Direction::CitedBy(CitedByOptions::default()),
+            GraphSource::Auto,
+            50,
+        )
+        .unwrap();
+        assert_eq!(server.join().unwrap().len(), 2);
+        assert_eq!(got.source, "openalex");
+        assert_eq!(got.work, "W2345273518");
+        assert_eq!(got.page.0, Some(0));
+        assert!(got.page.1.is_empty());
+        assert_eq!(
+            got.fallback_note.as_deref(),
+            Some("Semantic Scholar not tried: no DOI or arXiv id")
+        );
+
+        // 3. cited-by --since with cited_by_count 0 and no DOI also exits 0 and
+        //    reports Semantic Scholar not tried.
+        let (base, server) = http::serve(vec![ok(oa_no_doi), ok(&oa_list_json(0, &[]))]);
+        let got = links_with(
+            &Http::new(),
+            Some(&format!("{base}/works")),
+            "http://127.0.0.1:9/unused",
+            &work,
+            Direction::CitedBy(CitedByOptions {
+                since: Some(date("2025-01-01")),
+                sort: None,
+            }),
+            GraphSource::Auto,
+            50,
+        )
+        .unwrap();
+        assert_eq!(server.join().unwrap().len(), 2);
+        assert_eq!(got.source, "openalex");
+        assert!(got.page.1.is_empty());
+        assert_eq!(
+            got.fallback_note.as_deref(),
+            Some("Semantic Scholar not tried: no DOI or arXiv id")
+        );
+    }
+
+    #[test]
+    fn openalex_zero_with_s2_404_succeeds_but_missing_work_or_http_error_fails() {
+        let ok = |body: &str| http::response("200 OK", &["Content-Type: application/json"], body);
+        let oa_with_doi = r#"{"id":"https://openalex.org/W42","doi":"https://doi.org/10.5555/zero","title":"Zero","publication_year":2024,"cited_by_count":0,"referenced_works":[]}"#;
+
+        // OpenAlex 200 (0 citing works) + S2 404 -> Ok(Links) from openalex naming S2 404.
+        let (base, server) = http::serve(vec![
+            ok(oa_with_doi),
+            ok(&oa_list_json(0, &[])),
+            http::response("404 Not Found", &[], ""),
+        ]);
+        let work = Work::parse("10.5555/zero").unwrap();
+        let got = links_with(
+            &Http::new(),
+            Some(&format!("{base}/works")),
+            &format!("{base}/paper"),
+            &work,
+            Direction::CitedBy(CitedByOptions::default()),
+            GraphSource::Auto,
+            10,
+        )
+        .unwrap();
+        assert_eq!(server.join().unwrap().len(), 3);
+        assert_eq!(got.source, "openalex");
+        assert_eq!(got.work, "W42");
+        assert_eq!(got.page.0, Some(0));
+        assert!(got.page.1.is_empty());
+        assert_eq!(
+            got.fallback_note.as_deref(),
+            Some("Semantic Scholar has no paper DOI:10.5555/zero")
+        );
+
+        // OpenAlex 404 with no DOI -> Err (work not found, not a true zero).
+        let (base, server) = http::serve(vec![http::response("404 Not Found", &[], "")]);
+        let missing = Work::OpenAlex("W999999999".into());
+        let err = links_with(
+            &Http::new(),
+            Some(&format!("{base}/works")),
+            "http://127.0.0.1:9/unused",
+            &missing,
+            Direction::Refs,
+            GraphSource::Auto,
+            10,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert!(err.contains("OpenAlex has no record"), "{err}");
+        assert!(err.contains("Semantic Scholar needs a DOI"), "{err}");
+
+        // Explicit --source s2 on an OpenAlex id -> Err.
+        let err = links_with(
+            &Http::new(),
+            Some("http://127.0.0.1:9/unused"),
+            "http://127.0.0.1:9/unused",
+            &missing,
+            Direction::Refs,
+            GraphSource::S2,
+            10,
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("Semantic Scholar needs a DOI"), "{err}");
+
+        // OpenAlex 404 + S2 404 -> Err.
+        let (base, server) = http::serve(vec![
+            http::response("404 Not Found", &[], ""),
+            http::response("404 Not Found", &[], ""),
+        ]);
+        let err = links_with(
+            &Http::new(),
+            Some(&format!("{base}/works")),
+            &format!("{base}/paper"),
+            &work,
+            Direction::CitedBy(CitedByOptions::default()),
+            GraphSource::Auto,
+            10,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(server.join().unwrap().len(), 2);
+        assert!(err.contains("Semantic Scholar has no paper"), "{err}");
+
+        // Failed request (HTTP 400 on OpenAlex) -> Err.
+        let (base, server) = http::serve(vec![http::response("400 Bad Request", &[], "")]);
+        let err = links_with(
+            &Http::new(),
+            Some(&format!("{base}/works")),
+            "http://127.0.0.1:9/unused",
+            &missing,
+            Direction::Refs,
+            GraphSource::Auto,
+            10,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert!(err.contains("400"), "{err}");
+
+        // Failed S2 request (HTTP 400) after OpenAlex 0 -> Err (keep exit 2 for failed request).
+        let (base, server) = http::serve(vec![
+            ok(oa_with_doi),
+            http::response("400 Bad Request", &[], ""),
+        ]);
+        let err = links_with(
+            &Http::new(),
+            Some(&format!("{base}/works")),
+            &format!("{base}/paper"),
+            &work,
+            Direction::Refs,
+            GraphSource::Auto,
+            10,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(server.join().unwrap().len(), 2);
+        assert!(err.contains("400"), "{err}");
     }
 }

@@ -16,7 +16,8 @@ Paths that `papers` prints (a result's `note`, a written stub, and registry `tex
 | --- | --- | --- |
 | `fetch` | Metadata and abstract for arXiv ids, DOIs, SSRN/NBER URLs, OpenAlex work ids (`openalex:W…`), or `--title` | `papers fetch 2601.00001 10.1234/abc` |
 | `search` | Search arXiv (default), OpenAlex, DBLP, Semantic Scholar, or CiNii Research | `papers search --source openalex "retrieval evaluation" --since 2024-01-01` |
-| `seen` | Is a work already in the registry or notes? Prints matching keys (resolving unmatched arXiv ids via arXiv metadata) | `papers seen 10.1234/abc` |
+| `seen` | Is a work already in the registry, notes, or another git worktree's registry? Prints matching keys (resolving unmatched arXiv ids via arXiv metadata) | `papers seen 10.1234/abc` |
+| `next` | Print and reserve the next free numeric catalogue reference number across this checkout, the default branch, and every other `git worktree list` checkout | `papers next --count 2` |
 | `registry build` | Parse the catalogue or notes into the registry, keeping tool-added state | `papers registry build` |
 | `registry check` | Duplicates, missing ids, bad dates, parse problems, as `rf.finding/1` | `papers registry check --format jsonl` |
 | `registry remove` | Delete registry entries whose key is no longer in the source (refuses keys still in the source) | `papers registry remove <key>` |
@@ -47,15 +48,26 @@ Paths that `papers` prints (a result's `note`, a written stub, and registry `tex
   text: sources/text/87.txt
   ```
 
-- `papers seen <ref>` checks the registry and notes locally first (`doi`, `arxiv`, `openalex`, `url`, or `title`). When an arXiv id (or `10.48550/arXiv.<id>` DOI) has no local match, it fetches the paper's arXiv metadata (cached for 7 days, with OAI-PMH fallback) and matches the archive by its journal DOI (`arxiv->doi`) or normalized title (`arxiv->title`).
+- `papers seen <ref>` checks the registry and notes locally and every other `git worktree list` checkout's registry (`doi`, `arxiv`, `openalex`, `url`, or `title`). Matches registered in another worktree are printed with origin `worktree:<branch>` (and `"branch": "<branch>"` in `--json`); worktree hits on a key already matched in the local registry are suppressed so shared history does not repeat. A worktree whose registry is missing or unreadable is skipped with a notice on stderr. When an arXiv id (or `10.48550/arXiv.<id>` DOI) has no direct match, `seen` fetches the paper's arXiv metadata (cached for 7 days, with OAI-PMH fallback) and matches by its journal DOI (`arxiv->doi`) or normalized title (`arxiv->title`).
 
 - `papers read <ref>` prints the same block. When a recorded text still has its recorded sha256, `read` prints its path and manifest and downloads nothing (if `--out` was passed, it notes that `--out` was not used and names the recorded text path). `--force` downloads.
 - `papers fetch` and `papers stub` take an OpenAlex work id as `openalex:W2345273518`, as its `https://openalex.org/…` URL, or as a bare `W2345273518`, for a work that has no DOI or arXiv id. `papers stub --title "<title>"` takes the OpenAlex work whose title is equal after normalisation; when none is, it lists the closest works by id and writes nothing. When several works have that title, it lists them too. Such a stub holds the id in an `openalex` line, and its `url` is the DOI, else the OpenAlex page. When the first author's name or the title has no Latin letters, the stub's `id` line carries a TODO, because the note id needs a romanisation by hand; `--write` then refuses, so print the stub and save it under the id you choose.
 - `papers search`, `refs` and `cited-by` start each result that the archive holds with `seen: key 87`. They match by DOI, arXiv id, OpenAlex id, URL and normalised title.
-- `papers refs` accepts a registry key (as `--key <KEY>` or a positional key) and `--source local`. For a registry key, or when OpenAlex and Semantic Scholar both return no references for a registered paper, `refs` reads the structure sidecar's reference list (building it first if missing or stale), prints each entry with `local:<path>:<lines>` and the same `seen:` marking, and names the local text on stderr. When no references are found, the error or empty summary names this fallback.
+- `papers refs` accepts a registry key (as `--key <KEY>` or a positional key) and `--source local`. For a registry key, or when OpenAlex and Semantic Scholar both return no references for a registered paper, `refs` reads the structure sidecar's reference list (building it first if missing or stale), prints each entry with `local:<path>:<lines>` and the same `seen:` marking, and names the local text on stderr. When OpenAlex answers with 0 references or citing works and Semantic Scholar cannot be tried (no DOI or arXiv id) or has no record of the paper, `refs` (after any local text fallback) and `cited-by` print the 0-count summary naming the skipped or missing source on stderr and exit 0; missing works and failed requests still exit 2.
 - `papers search` prints the time and result count of the last run of the same search, from the search log, on stderr. The same search has the same source, query and `--since`, and for arXiv the same `--category`: `papers: searched before: last run 2026-11-07T03:00:00Z, 20 results (1 run of this arxiv query in .research/papers/search.jsonl)`.
 - `papers search` on arXiv AND-s plain words. When such a search of two or more words finds nothing, it says so on stderr and names the retries: fewer words, `ti:`/`abs:` field syntax, or `--source openalex` (with `--since` or `--category`, it names those filters too).
 - `papers search` bounds its total retry, cooldown, throttle, and request wait to 90 seconds by default (`--max-wait <SECONDS>` overrides it, and also works on other commands). When a rate limit or retry would exceed that limit, `papers` exits 2 with a message saying it is rate-limited and to re-run later. When an arXiv search page returns 0 results after an HTTP 429 retry, `papers` retries that page once within the wait bound; if it is still 0, it warns on stderr that the zero may be false, skips logging the run, and exits 1. Pass `--no-log` with `--cache-dir <DIR>` or `PAPERS_CACHE_DIR` to keep `papers` from writing inside a repository checkout.
+
+## `next`
+
+`papers next [--count N] [--peek] [--catalogue <path>] [--registry <path>]` prints the next free numeric catalogue reference number (`max + 1`, or `1` when none exists yet) across:
+
+- this checkout's registry and catalogue (when configured),
+- the default branch (and its `origin/` or local counterpart when distinct),
+- every other checkout listed by `git worktree list` (skipping any worktree whose registry file is missing or unreadable with a notice on stderr, not an error), and
+- numbers previously reserved in the main checkout's ignored state directory (`<state_dir>/papers/reserved-keys.json`).
+
+By default `papers next` acquires an exclusive lock on `reserved-keys.json.lock` in the main checkout's state directory, records the highest returned number, and prints the reserved number(s), one per line, so concurrent worktrees do not take the same key even before writing to the catalogue or registry. Pass `--count N` (1–1000) to reserve `N` consecutive numbers at once, or `--peek` to print the next free number(s) without recording a reservation.
 
 ## `registry build`
 
@@ -89,6 +101,7 @@ Every write (`registry build`, `registry remove`, `registry attach`, `registry r
 | `duplicate-chain` | warn | `duplicate_of` names a key that is itself a duplicate. The message names the key the chain ends at, which `duplicate_of` should name. |
 | `verified-mismatch` | warn | `verify --record` recorded `mismatch` or `not-found` in `verified.status`; `match` and `manual` give no finding. Check the entry, then run `verify --keys <key> --record` again. |
 | `malformed-doi` | warn | The `doi` does not parse as a DOI, or ends in a character other than an ASCII letter, an ASCII digit or `)`, such as a stray backtick. A few valid DOIs, such as old SICI DOIs ending in `#`, also get it. |
+| `year-id-mismatch` | warn | The entry's `year` differs widely from a year embedded in its DOI (`> 10` years) or arXiv id (`> 10` years earlier or `> 15` years later), catching stale or misparsed years such as a page number read as a publication year. |
 | `no-identifier` | warn | The entry has no DOI, arXiv id or URL. |
 | `malformed-date` | error (warn for reported dates) | An access date, a reported date, `checked` or `verified.at` is not a calendar date. |
 | `invalid-value` | error | `type` or `depth` is outside the `rf.reference/1` vocabulary, `verified.status` is not `match`, `mismatch`, `not-found` or `manual`, or `ids.openalex` is not an OpenAlex work id. |
@@ -96,6 +109,10 @@ Every write (`registry build`, `registry remove`, `registry attach`, `registry r
 | `key-missing-from-source` | warn | A registry key is no longer in the source. |
 | `registry-stale` | warn | The registry differs from a fresh parse of the source. |
 | `derivative-stale` | warn | A file made from a text or PDF records an input sha256 that the input no longer has: a structure sidecar whose text changed, a Docling text whose `<name>.pdf` changed, or a paper card whose text changed. The message names the command that makes it again. Inputs that are not in the checkout, such as git-ignored texts in a worktree, are skipped. |
+| `worktree-duplicate-doi`, `worktree-duplicate-arxiv` | warn | Another `git worktree list` checkout's registry already registers the same DOI or arXiv id under a different key (not already duplicated locally or annotated via `duplicate_of`). The finding names the other worktree's branch. |
+| `worktree-key-conflict` | warn | Another `git worktree list` checkout's registry uses the same key for a different normalized title. The finding names the other worktree's branch. |
+
+Worktrees whose registry file is missing or unreadable are skipped with a notice on stderr rather than failing `registry check`.
 
 These parse issues are also reported:
 
