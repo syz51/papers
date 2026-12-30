@@ -72,7 +72,7 @@ fn write_file(path: &Path, content: &str) {
 
 fn search_line(at: &str, query: &str) -> String {
     format!(
-        r#"{{"schema":"rf.search/1","at":"{at}","source":"arxiv","query":"{query}","params":{{}},"results":[],"seen":[]}}"#
+        r#"{{"schema":"rf.papers-search/1","at":"{at}","source":"arxiv","query":"{query}","params":{{}},"results":[],"seen":[]}}"#
     )
 }
 

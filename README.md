@@ -125,7 +125,7 @@ papers setup --global
 | --- | --- |
 | [docs/commands.md](docs/commands.md) | Full subcommand details: registered-first output, `registry build`/`check`/`remove`/`record-pdfs`/`abstracts`, `verify` rules, `read` & Docling second text, `card`, `bib`, and `cite` |
 | [docs/configuration.md](docs/configuration.md) | `research.toml` keys and defaults, environment variables, HTTP lookup cache, and turning cards off |
-| [docs/schemas.md](docs/schemas.md) | `rf.reference/1`, `rf.paper-structure/1`, `rf.paper-card/1`, and `rf.search/1` |
+| [docs/schemas.md](docs/schemas.md) | `rf.reference/1`, `rf.paper-structure/1`, `rf.paper-card/1`, and `rf.papers-search/1` |
 | [docs/sources-and-citations.md](docs/sources-and-citations.md) | Network client, cross-process 429 cooldowns, arXiv OAI-PMH fallback, provider rate limits, and `ipsj` citation style |
 | [docs/interfaces.md](docs/interfaces.md) | Normative cross-tool output and sidecar contracts |
 

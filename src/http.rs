@@ -707,11 +707,32 @@ fn cooldown_dir() -> Result<&'static Path, String> {
 }
 
 /// The recorded cooldown; none when the file is missing or unreadable.
+/// An unreadable or unparsable cooldown file is warned about and removed so
+/// future writes start cleanly.
 fn read_cooldown(path: &Path) -> Cooldown {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Cooldown::default(),
+        Err(e) => {
+            eprintln!(
+                "papers: warning: cannot read rate-limit cooldown {}: {e}; removing it",
+                path.display()
+            );
+            let _ = std::fs::remove_file(path);
+            return Cooldown::default();
+        }
+    };
+    match serde_json::from_str(&text) {
+        Ok(cooldown) => cooldown,
+        Err(e) => {
+            eprintln!(
+                "papers: warning: unreadable rate-limit cooldown {}: {e}; removing it",
+                path.display()
+            );
+            let _ = std::fs::remove_file(path);
+            Cooldown::default()
+        }
+    }
 }
 
 fn write_cooldown(path: &Path, cooldown: &Cooldown) {
@@ -1656,5 +1677,21 @@ mod tests {
         server.join().unwrap();
         assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
         assert!(err.contains("--max-wait"), "{err}");
+    }
+
+    #[test]
+    fn read_cooldown_removes_unparsable_file_and_ignores_missing() {
+        let dir = std::env::temp_dir().join(format!("papers-cd-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.cooldown");
+        assert_eq!(read_cooldown(&missing).until_ms, 0);
+        assert!(!missing.exists());
+
+        let bad = dir.join("bad.cooldown");
+        std::fs::write(&bad, "garbage{").unwrap();
+        assert_eq!(read_cooldown(&bad).until_ms, 0);
+        assert!(!bad.exists(), "unparsable cooldown file should be removed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

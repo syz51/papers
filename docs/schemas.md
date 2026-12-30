@@ -79,12 +79,12 @@ A paper card lists what a paper claims, each item with a verbatim quote from the
 
 See [commands.md](commands.md#paper-cards-card) for card generation, item-keeping rules, the 80% gate, and `--preflight`; [configuration.md](configuration.md#turning-cards-off) for turning cards off; and [interfaces.md](interfaces.md#paper-cards-rfpaper-card1) for the normative contract.
 
-## Search log: `rf.search/1`
+## Search log: `rf.papers-search/1`
 
-Every `search`, `fetch`, `refs` and `cited-by` appends one JSON line per query to `[papers] search_log`. `--no-log` turns this off. The log means a literature review can show what was searched, when, and what came back, without reconstructing it later. `search` reads it: a query that was already run on the same source is reported with the time and result count of its last run. A `fetch` of a registered paper makes no request and adds no line.
+Every `search`, `fetch`, `refs` and `cited-by` appends one JSON line per query to `[papers] search_log`. `--no-log` turns this off. The log means a literature review can show what was searched, when, and what came back, without reconstructing it later. `search` reads it (accepting both `rf.papers-search/1` and legacy `rf.search/1` lines emitted before `papers` 0.25.0): a query that was already run on the same source is reported with the time and result count of its last run. A `fetch` of a registered paper makes no request and adds no line.
 
 ```json
-{"schema":"rf.search/1","at":"2026-11-07T03:00:00Z","source":"arxiv","query":"retrieval evaluation","params":{"max":20,"since":"2024-01-01","categories":[],"sort":"relevance","arxiv_query":"all:retrieval AND all:evaluation","total":130},"results":[{"id":"arxiv:2601.00001v2","title":"…","year":2026}],"seen":["12"]}
+{"schema":"rf.papers-search/1","at":"2026-11-07T03:00:00Z","source":"arxiv","query":"retrieval evaluation","params":{"max":20,"since":"2024-01-01","categories":[],"sort":"relevance","arxiv_query":"all:retrieval AND all:evaluation","total":130},"results":[{"id":"arxiv:2601.00001v2","title":"…","year":2026}],"seen":["12"]}
 ```
 
 | Field | Meaning |

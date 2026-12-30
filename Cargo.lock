@@ -248,8 +248,8 @@ dependencies = [
 
 [[package]]
 name = "claimcheck"
-version = "0.16.3"
-source = "git+https://github.com/syz51/claimcheck?rev=017c493079692d7ba2ffed140502aea8d3526b2d#017c493079692d7ba2ffed140502aea8d3526b2d"
+version = "0.17.1"
+source = "git+https://github.com/syz51/claimcheck?rev=07973d674f11b4fb8e744db928a057ba3b831c7b#07973d674f11b4fb8e744db928a057ba3b831c7b"
 dependencies = [
  "clap",
  "pulldown-cmark",
@@ -529,7 +529,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1021,7 +1021,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "papers"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "claimcheck",
  "clap",
@@ -1268,7 +1268,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1506,7 +1506,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

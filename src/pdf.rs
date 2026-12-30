@@ -6,7 +6,6 @@ use std::io::{ErrorKind, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use pdf_extract::{Dictionary, Document, Object, ObjectId, content::Content};
@@ -961,16 +960,23 @@ pub fn run_with_input(
             Err(e) => return Err(format!("{program}: {e}{}", stop(&mut child))),
         }
     };
-    let joined = |reader: JoinHandle<std::io::Result<Vec<u8>>>| {
-        reader
-            .join()
-            .expect("a reader thread does not panic")
-            .map_err(|e| format!("{program} output: {e}"))
+    let drain_deadline = Instant::now() + Duration::from_secs(2);
+    let joined = |stream: &str, reader: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>| {
+        let wait = drain_deadline.saturating_duration_since(Instant::now());
+        match reader.recv_timeout(wait) {
+            Ok(res) => res.map_err(|e| format!("{program} {stream}: {e}")),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+                "{program} exited ({status}), but a child process held its {stream} pipe open past 2s"
+            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(format!("{program} {stream} reader disconnected"))
+            }
+        }
     };
     if let Some(writer) = writer {
-        writer.join().expect("the writer thread does not panic");
+        let _ = writer.join();
     }
-    let (out, err) = (joined(stdout)?, joined(stderr)?);
+    let (out, err) = (joined("stdout", stdout)?, joined("stderr", stderr)?);
     if out.len() as u64 > max_output {
         return Err(format!("{program} printed more than {max_output} bytes"));
     }
@@ -988,12 +994,15 @@ pub fn run_with_input(
 fn read_limited(
     pipe: Option<impl Read + Send + 'static>,
     limit: u64,
-) -> JoinHandle<std::io::Result<Vec<u8>>> {
+) -> std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>> {
     let pipe = pipe.expect("the pipe is set up when the child is spawned");
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut out = Vec::new();
-        pipe.take(limit).read_to_end(&mut out).map(|_| out)
-    })
+        let res = pipe.take(limit).read_to_end(&mut out).map(|_| out);
+        let _ = tx.send(res);
+    });
+    rx
 }
 
 /// Reads a child's piped output to its end on a new thread, keeping the last
@@ -1001,27 +1010,30 @@ fn read_limited(
 fn read_tail(
     pipe: Option<impl Read + Send + 'static>,
     limit: usize,
-) -> JoinHandle<std::io::Result<Vec<u8>>> {
+) -> std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>> {
     let mut pipe = pipe.expect("the pipe is set up when the child is spawned");
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut out = Vec::new();
         let mut buf = [0; 8192];
-        loop {
+        let res = loop {
             let n = match pipe.read(&mut buf) {
                 Ok(0) => {
                     out.drain(..out.len().saturating_sub(limit));
-                    return Ok(out);
+                    break Ok(out);
                 }
                 Ok(n) => n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
+                Err(e) => break Err(e),
             };
             out.extend_from_slice(&buf[..n]);
             if out.len() > 2 * limit {
                 out.drain(..out.len() - limit);
             }
-        }
-    })
+        };
+        let _ = tx.send(res);
+    });
+    rx
 }
 
 /// Kills and reaps `child`; says how that went, as the end of a message.
@@ -2081,5 +2093,27 @@ pub(crate) mod tests {
         let warn = private_use_warning(supp).unwrap();
         assert!(warn.contains("2 private-use code points"), "{warn}");
         assert!(!warn.contains("distinct"), "{warn}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_input_bounds_grandchild_holding_stdout() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "(sleep 30) & echo partial"]);
+        let start = Instant::now();
+        let err = run_with_input(
+            "stub-pdftotext",
+            cmd,
+            None,
+            Duration::from_secs(10),
+            1024 * 1024,
+        )
+        .unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "expected bounded drain, took {elapsed:?}"
+        );
+        assert!(err.contains("pipe"), "{err}");
     }
 }

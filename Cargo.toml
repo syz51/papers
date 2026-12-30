@@ -1,6 +1,6 @@
 [package]
 name = "papers"
-version = "0.24.0"
+version = "0.25.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Literature CLI for agent-driven research: arXiv, Crossref and OpenAlex metadata, a reference registry, open-access reading, and metadata verification"
@@ -13,7 +13,7 @@ categories = ["command-line-utilities"]
 publish = false
 
 [dependencies]
-claimcheck = { git = "https://github.com/syz51/claimcheck", rev = "017c493079692d7ba2ffed140502aea8d3526b2d" }
+claimcheck = { git = "https://github.com/syz51/claimcheck", rev = "07973d674f11b4fb8e744db928a057ba3b831c7b" }
 clap = { version = "4.6.7", features = ["derive"] }
 headless_chrome = "1.0.22"
 jiff = "1.1.1"
