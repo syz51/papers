@@ -160,3 +160,85 @@ fn search_no_log_with_cache_dir_and_rate_limit_exits_nonzero_and_writes_nothing_
     std::fs::remove_dir_all(&cache).unwrap();
     std::fs::remove_dir_all(&locks).unwrap();
 }
+
+#[test]
+fn unparsable_cooldown_warns_once_on_stderr_and_missing_is_silent() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let repo = temp_dir("cd-warn-repo");
+    let cache = temp_dir("cd-warn-cache");
+    let locks = temp_dir("cd-warn-locks");
+    std::fs::write(repo.join("research.toml"), "[papers]\n").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+
+    let cooldown = locks.join(format!("127.0.0.1_{}.cooldown", addr.port()));
+    std::fs::write(&cooldown, "garbage{").unwrap();
+
+    let url = format!("http://{addr}/paper.pdf");
+    let lock_str = locks.to_str().unwrap();
+    let cache_str = cache.to_str().unwrap();
+
+    // 1. Unparsable cooldown file emits exactly one stderr warning naming the file and is removed.
+    let out = papers(
+        &repo,
+        &["read", "--no-browser", &url],
+        &[
+            ("PAPERS_LOCK_DIR", lock_str),
+            ("PAPERS_CACHE_DIR", cache_str),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let warnings: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("rate-limit cooldown"))
+        .collect();
+    assert_eq!(
+        warnings.len(),
+        1,
+        "expected 1 cooldown warning, got:\n{stderr}"
+    );
+    assert!(
+        warnings[0].contains(cooldown.to_str().unwrap()),
+        "warning did not name {}: {}",
+        cooldown.display(),
+        warnings[0]
+    );
+    assert!(
+        !cooldown.exists(),
+        "unparsable cooldown file should be removed"
+    );
+
+    // 2. Missing cooldown file prints no cooldown warning.
+    let out2 = papers(
+        &repo,
+        &["read", "--no-browser", &url],
+        &[
+            ("PAPERS_LOCK_DIR", lock_str),
+            ("PAPERS_CACHE_DIR", cache_str),
+        ],
+    );
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        !stderr2.contains("cooldown"),
+        "missing cooldown file should not warn, got:\n{stderr2}"
+    );
+
+    server.join().unwrap();
+    std::fs::remove_dir_all(&repo).unwrap();
+    std::fs::remove_dir_all(&cache).unwrap();
+    std::fs::remove_dir_all(&locks).unwrap();
+}
