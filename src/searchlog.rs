@@ -1,6 +1,7 @@
-//! The search log: one `rf.search/1` JSON line per search or lookup, appended
-//! to `[papers] search_log`, so a literature review can show what was searched,
-//! when, and what came back.
+//! The search log: one `rf.papers-search/1` JSON line per search or lookup,
+//! appended to `[papers] search_log`, so a literature review can show what was
+//! searched, when, and what came back. Legacy `rf.search/1` entries remain
+//! readable for backwards compatibility.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -10,7 +11,13 @@ use serde_json::Value;
 
 use crate::seen::{Index, Query};
 
-pub const SCHEMA: &str = "rf.search/1";
+pub const SCHEMA: &str = "rf.papers-search/1";
+/// Legacy schema emitted before `papers` 0.25.0 (collided with `lab search`).
+pub const LEGACY_SCHEMA: &str = "rf.search/1";
+
+fn is_search_schema(schema: Option<&str>) -> bool {
+    matches!(schema, Some(SCHEMA) | Some(LEGACY_SCHEMA))
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Item {
@@ -152,7 +159,7 @@ pub fn earlier(path: &Path, same: &Same) -> Result<Option<Earlier>, String> {
             Some(_) => param("arxiv_query").and_then(Value::as_str),
             None => field("query"),
         };
-        if field("schema") != Some(SCHEMA)
+        if !is_search_schema(field("schema"))
             || field("source") != Some(same.source)
             || param("command").is_some()
             || logged.map(normal_query).as_deref() != Some(wanted.as_str())
@@ -247,7 +254,7 @@ mod tests {
         e.at = "2026-11-07T00:00:00Z".into();
         let line = serde_json::to_string(&e).unwrap();
         assert!(
-            line.starts_with(r#"{"schema":"rf.search/1","at":"2026-11-07T00:00:00Z","source":"arxiv","query":"widgets","params":{"max":3},"results":[{"id":"arxiv:2601.00001v2","title":"A","year":2026}"#),
+            line.starts_with(r#"{"schema":"rf.papers-search/1","at":"2026-11-07T00:00:00Z","source":"arxiv","query":"widgets","params":{"max":3},"results":[{"id":"arxiv:2601.00001v2","title":"A","year":2026}"#),
             "{line}"
         );
         let dir = std::env::temp_dir().join(format!("papers-log-test-{}", std::process::id()));
@@ -272,14 +279,24 @@ mod tests {
         };
         assert_eq!(earlier(&path, &same("openalex", "widgets")), Ok(None));
         std::fs::create_dir_all(&dir).unwrap();
-        let line = |at: &str, source: &str, query: &str, params: &str, n: usize| {
+        let line_with_schema = |schema: &str,
+                                at: &str,
+                                source: &str,
+                                query: &str,
+                                params: &str,
+                                n: usize| {
             let results = vec![r#"{"id":"x","title":null,"year":null}"#; n].join(",");
             format!(
-                r#"{{"schema":"rf.search/1","at":"{at}","source":"{source}","query":"{query}","params":{params},"results":[{results}],"seen":[]}}"#
+                r#"{{"schema":"{schema}","at":"{at}","source":"{source}","query":"{query}","params":{params},"results":[{results}],"seen":[]}}"#
             )
         };
+        let line = |at: &str, source: &str, query: &str, params: &str, n: usize| {
+            line_with_schema(SCHEMA, at, source, query, params, n)
+        };
         let log = [
-            line(
+            // Legacy rf.search/1 line emitted before papers 0.25.0 must still be read.
+            line_with_schema(
+                LEGACY_SCHEMA,
                 "2026-11-01T00:00:00Z",
                 "openalex",
                 "Synthetic  Widgets",

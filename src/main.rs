@@ -3577,11 +3577,22 @@ struct Target<'a> {
     docling: &'a [String],
 }
 
-/// What a successful download produced.
+/// What a successful download or extraction produced.
 enum Saved {
-    Text(registry::Text),
+    Text {
+        text: registry::Text,
+        /// The PDF path staged by this run (`None` when reused or unchanged).
+        staged_pdf: Option<PathBuf>,
+    },
     /// A PDF with no extractable text.
     PdfOnly,
+}
+
+/// Files staged by the current run for [`finish_text`] to commit or discard.
+#[derive(Default)]
+struct Staged {
+    text: bool,
+    pdf: Option<PathBuf>,
 }
 
 /// A file-name stem for a URL without a paper id: its host and last path
@@ -3715,25 +3726,38 @@ fn file_name_key(key: &str) -> String {
     }
 }
 
+fn sha256_file_checked(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(Some(http::sha256_hex(&b))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+    }
+}
+
 fn sha256_file(path: &Path) -> Option<String> {
-    std::fs::read(path).ok().map(|b| http::sha256_hex(&b))
+    sha256_file_checked(path).ok().flatten()
 }
 
 /// A recorded text whose file still has the recorded hash. When there is none,
-/// says which recorded files changed since.
-fn existing_text(config: &config::Config, recorded: &[registry::Text]) -> Option<registry::Text> {
+/// says which recorded files changed since. Returns an error on read failures
+/// other than `NotFound` so an unreadable recorded text is never silently
+/// redownloaded or replaced.
+fn existing_text(
+    config: &config::Config,
+    recorded: &[registry::Text],
+) -> Result<Option<registry::Text>, String> {
     let mut changed: Vec<&str> = Vec::new();
     for t in recorded {
-        match sha256_file(&config.root.join(&t.path)) {
-            Some(sha) if sha == t.sha256 => return Some(t.clone()),
+        match sha256_file_checked(&config.root.join(&t.path))? {
+            Some(sha) if sha == t.sha256 => return Ok(Some(t.clone())),
             Some(_) if !changed.contains(&t.path.as_str()) => changed.push(&t.path),
-            _ => {}
+            Some(_) | None => {}
         }
     }
     for path in changed {
         println!("{path} changed since its sha256 was recorded; downloading again");
     }
-    None
+    Ok(None)
 }
 
 fn normalize_read_input(input: &str) -> String {
@@ -3859,7 +3883,7 @@ fn read(
             .collect();
         let kept = match o.force {
             true => None,
-            false => existing_text(config, &texts),
+            false => existing_text(config, &texts)?,
         };
         let Some(text) = kept else {
             if !o.force {
@@ -4034,15 +4058,49 @@ fn read_local_file(
         println!("source: {source}");
     }
     let pdf_path = target.dir.join(format!("{}.pdf", target.name));
-    if sha256_file(&pdf_path).as_deref() == Some(http::sha256_hex(&bytes).as_str()) {
+    let pdf_staged = if sha256_file(&pdf_path).as_deref() == Some(http::sha256_hex(&bytes).as_str())
+    {
         println!("pdf: {} (unchanged)", pdf_path.display());
+        false
     } else {
-        std::fs::write(&pdf_path, &bytes).map_err(|e| format!("{}: {e}", pdf_path.display()))?;
-        println!("pdf: {}", pdf_path.display());
-    }
-    match extract_pdf(&target, &bytes, origin, Some(finding::now()))? {
-        Saved::Text(t) => finish_text(config, o, entry.as_ref(), &manifest, &out_text, t, true),
-        Saved::PdfOnly => Ok(false),
+        derivative::stage(&pdf_path, &bytes)?;
+        true
+    };
+    let read_pdf = if pdf_staged {
+        derivative::pending(&pdf_path)
+    } else {
+        pdf_path.clone()
+    };
+    let extracted = match extract_pdf_from(&target, &read_pdf, &bytes, origin, Some(finding::now()))
+    {
+        Ok(saved) => saved,
+        Err(e) => {
+            if pdf_staged {
+                derivative::discard(&pdf_path);
+            }
+            return Err(e);
+        }
+    };
+    match extracted {
+        Saved::Text { text, .. } => finish_text(
+            config,
+            o,
+            entry.as_ref(),
+            &manifest,
+            &out_text,
+            text,
+            Staged {
+                text: true,
+                pdf: pdf_staged.then_some(pdf_path),
+            },
+        ),
+        Saved::PdfOnly => {
+            if pdf_staged {
+                derivative::commit(&pdf_path)?;
+                println!("pdf: {}", pdf_path.display());
+            }
+            Ok(false)
+        }
     }
 }
 
@@ -4135,7 +4193,7 @@ fn read_from(
             .flat_map(|r| r.texts.clone())
             .filter(|t| !is_docling(t)),
     );
-    let current = existing_text(config, &recorded);
+    let current = existing_text(config, &recorded)?;
     let txt_path = config.display(&out_dir.join(format!("{name}.txt")));
     // The mode of the text this run would replace: the current one, else one
     // recorded at the same path. Texts recorded before modes were, or attached
@@ -4164,7 +4222,15 @@ fn read_from(
                 "already have {} (sha256 matches); not downloading (--force to fetch again)",
                 t.path
             );
-            return finish_text(config, o, entry.as_ref(), &sidecar, &txt_file, t, false);
+            return finish_text(
+                config,
+                o,
+                entry.as_ref(),
+                &sidecar,
+                &txt_file,
+                t,
+                Staged::default(),
+            );
         }
         let pdf_path = out_dir.join(format!("{name}.pdf"));
         let pdf = match (t.pdf_sha256(), std::fs::read(&pdf_path)) {
@@ -4236,7 +4302,18 @@ fn read_from(
     if let Some((bytes, t)) = local {
         // The PDF's origin and download time stay those recorded for it.
         return match extract_pdf(&target, &bytes, t.origin, t.retrieved)? {
-            Saved::Text(t) => finish_text(config, o, entry.as_ref(), &sidecar, &txt_file, t, true),
+            Saved::Text { text, staged_pdf } => finish_text(
+                config,
+                o,
+                entry.as_ref(),
+                &sidecar,
+                &txt_file,
+                text,
+                Staged {
+                    text: true,
+                    pdf: staged_pdf,
+                },
+            ),
             Saved::PdfOnly => Ok(false),
         };
     }
@@ -4250,9 +4327,18 @@ fn read_from(
     };
     let saved = download(http, &input, reference.as_ref(), target, &mut browse)?;
     match saved {
-        Some(Saved::Text(t)) => {
-            finish_text(config, o, entry.as_ref(), &sidecar, &txt_file, t, true)
-        }
+        Some(Saved::Text { text, staged_pdf }) => finish_text(
+            config,
+            o,
+            entry.as_ref(),
+            &sidecar,
+            &txt_file,
+            text,
+            Staged {
+                text: true,
+                pdf: staged_pdf,
+            },
+        ),
         Some(Saved::PdfOnly) => Ok(false),
         None => {
             println!("{NO_CANDIDATE_PDF_MSG}");
@@ -4351,25 +4437,27 @@ fn read_docling(
         .collect();
     let saved_pdf = std::fs::read(&pdf_path).ok();
     let pdf_sha = saved_pdf.as_deref().map(http::sha256_hex);
-    if !o.force
-        && let Some(t) = recorded.iter().find(|t| {
-            sha256_file(&config.root.join(&t.path)).as_deref() == Some(t.sha256.as_str())
+    if !o.force {
+        for t in &recorded {
+            if sha256_file_checked(&config.root.join(&t.path))?.as_deref()
+                == Some(t.sha256.as_str())
                 && (pdf_sha.is_none() || pdf_sha.as_deref() == t.pdf_sha256())
-        })
-    {
-        println!(
-            "already have {} (sha256 matches); not converting (--force to convert again)",
-            t.path
-        );
-        return finish_text(
-            config,
-            o,
-            entry.as_ref(),
-            &manifest,
-            &md_path,
-            t.clone(),
-            false,
-        );
+            {
+                println!(
+                    "already have {} (sha256 matches); not converting (--force to convert again)",
+                    t.path
+                );
+                return finish_text(
+                    config,
+                    o,
+                    entry.as_ref(),
+                    &manifest,
+                    &md_path,
+                    t.clone(),
+                    Staged::default(),
+                );
+            }
+        }
     }
     // Every text that names the PDF it was made from: the PDF's origin and
     // download time stay those recorded for it.
@@ -4435,9 +4523,18 @@ fn read_docling(
         }
     };
     match saved {
-        Some(Saved::Text(t)) => {
-            finish_text(config, o, entry.as_ref(), &manifest, &md_path, t, true)
-        }
+        Some(Saved::Text { text, staged_pdf }) => finish_text(
+            config,
+            o,
+            entry.as_ref(),
+            &manifest,
+            &md_path,
+            text,
+            Staged {
+                text: true,
+                pdf: staged_pdf,
+            },
+        ),
         Some(Saved::PdfOnly) => Ok(false),
         None => {
             println!("{NO_CANDIDATE_PDF_MSG}");
@@ -4446,11 +4543,12 @@ fn read_docling(
     }
 }
 
-/// Records a read text, writes its manifest, then moves the staged text
-/// (see [`derivative::pending`]) into place when `staged`: a reader never
-/// finds the text without its record. When a step fails, the steps before it
-/// are undone: the staged text is removed, the old manifest is put back, and
-/// the entry gets back the text it had. The structure sidecar comes last.
+/// Records a read text, writes its manifest, then moves the staged text and
+/// PDF (see [`derivative::pending`]) into place when staged by this run: a
+/// reader never finds the text without its record. When a step fails, the
+/// steps before it are undone: any text or PDF staged by this run is removed,
+/// the old manifest is put back, and the entry gets back the text it had. The
+/// structure sidecar comes last.
 fn finish_text(
     config: &config::Config,
     o: &ReadOptions,
@@ -4458,7 +4556,7 @@ fn finish_text(
     manifest: &Path,
     md_path: &Path,
     text: registry::Text,
-    staged: bool,
+    staged: Staged,
 ) -> Result<bool, String> {
     let line = serde_json::to_string(&text).expect("texts serialize");
     let old_manifest = std::fs::read(manifest).ok();
@@ -4473,14 +4571,20 @@ fn finish_text(
         }
         derivative::write(manifest, format!("{line}\n").as_bytes())?;
         manifest_written = true;
-        if staged {
+        if staged.text {
             derivative::commit(md_path)?;
+        }
+        if let Some(p) = &staged.pdf {
+            derivative::commit(p)?;
         }
         Ok::<_, String>(())
     })();
     if let Err(e) = written {
-        if staged {
+        if staged.text {
             derivative::discard(md_path);
+        }
+        if let Some(p) = &staged.pdf {
+            derivative::discard(p);
         }
         let mut undo = Vec::new();
         if manifest_written {
@@ -4499,8 +4603,11 @@ fn finish_text(
             false => format!("{e}; undoing it also failed: {}", undo.join("; ")),
         });
     }
+    if let Some(p) = &staged.pdf {
+        println!("pdf: {}", p.display());
+    }
     // A staged text's path is printed once it is in place.
-    if staged {
+    if staged.text {
         println!("text: {}", config.display(md_path));
     }
     structure_after_read(config, entry, text);
@@ -4963,8 +5070,10 @@ fn try_candidates(
     Ok(None)
 }
 
-/// Writes `<dir>/<name>.pdf` and stages its extracted text `<dir>/<name>.txt`
-/// (see [`extract_pdf`]); an unchanged PDF is not rewritten.
+/// Stages `<dir>/<name>.pdf` and its extracted text `<dir>/<name>.txt`
+/// (see [`extract_pdf`]); an unchanged PDF is not rewritten. The staged PDF
+/// is committed by [`finish_text`] (or immediately on `PdfOnly`) and discarded
+/// on failure so an earlier PDF is never overwritten by a failed step.
 fn save_pdf(target: &Target, body: &[u8], source: &str) -> Result<Saved, String> {
     let (dir, name) = (&target.dir, &target.name);
     debug_assert!(!name.contains(['/', '\\']) && !name.starts_with('.'));
@@ -4980,31 +5089,55 @@ fn save_pdf(target: &Target, body: &[u8], source: &str) -> Result<Saved, String>
         println!("source: {source}");
         Some(source.to_owned())
     };
-    if sha256_file(&pdf_path).as_deref() == Some(http::sha256_hex(body).as_str()) {
+    let staged_pdf = if sha256_file(&pdf_path).as_deref() == Some(http::sha256_hex(body).as_str()) {
         println!("pdf: {} (unchanged)", pdf_path.display());
+        false
     } else {
-        std::fs::write(&pdf_path, body).map_err(|e| format!("{}: {e}", pdf_path.display()))?;
-        println!("pdf: {}", pdf_path.display());
+        derivative::stage(&pdf_path, body)?;
+        true
+    };
+    let read_pdf = if staged_pdf {
+        derivative::pending(&pdf_path)
+    } else {
+        pdf_path.clone()
+    };
+    match extract_pdf_from(target, &read_pdf, body, origin, Some(finding::now())) {
+        Ok(Saved::PdfOnly) => {
+            if staged_pdf {
+                derivative::commit(&pdf_path)?;
+                println!("pdf: {}", pdf_path.display());
+            }
+            Ok(Saved::PdfOnly)
+        }
+        Ok(Saved::Text { text, .. }) => Ok(Saved::Text {
+            text,
+            staged_pdf: staged_pdf.then_some(pdf_path),
+        }),
+        Err(e) => {
+            if staged_pdf {
+                derivative::discard(&pdf_path);
+            }
+            Err(e)
+        }
     }
-    extract_pdf(target, body, origin, Some(finding::now()))
 }
 
-/// Converts `<dir>/<name>.pdf`, whose bytes are `body`, with Docling into the
+/// Converts `pdf_path`, whose bytes are `body`, with Docling into the
 /// staged `<dir>/<name>.docling.md` (see [`derivative::pending`]); the caller
 /// moves it into place once its record is written. Control characters are
 /// dropped as for a plain text (see [`pdf::drop_controls`]).
 fn docling_text(
     target: &Target,
+    pdf_path: &Path,
     body: &[u8],
     origin: Option<String>,
     retrieved: Option<String>,
 ) -> Result<Saved, String> {
-    let pdf_path = target.dir.join(format!("{}.pdf", target.name));
     let md_path = target
         .dir
         .join(format!("{}{}", target.name, docling::TEXT_SUFFIX));
     let tmp = derivative::pending(&md_path);
-    let staged = docling::convert(target.docling, &pdf_path, &tmp).and_then(|version| {
+    let staged = docling::convert(target.docling, pdf_path, &tmp).and_then(|version| {
         let raw = std::fs::read(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
         let text = pdf::drop_controls(String::from_utf8_lossy(&raw).into_owned());
         if text.as_bytes() != raw {
@@ -5038,7 +5171,10 @@ fn docling_text(
     saved
         .extra
         .insert("extractor".to_owned(), format!("docling {version}").into());
-    Ok(Saved::Text(saved))
+    Ok(Saved::Text {
+        text: saved,
+        staged_pdf: None,
+    })
 }
 
 /// Prints extraction-quality warnings shared across every extraction mode:
@@ -5062,16 +5198,26 @@ fn extract_pdf(
     origin: Option<String>,
     retrieved: Option<String>,
 ) -> Result<Saved, String> {
-    if target.extraction == registry::Extraction::Docling {
-        return docling_text(target, body, origin, retrieved);
-    }
     let pdf_path = target.dir.join(format!("{}.pdf", target.name));
+    extract_pdf_from(target, &pdf_path, body, origin, retrieved)
+}
+
+fn extract_pdf_from(
+    target: &Target,
+    pdf_path: &Path,
+    body: &[u8],
+    origin: Option<String>,
+    retrieved: Option<String>,
+) -> Result<Saved, String> {
+    if target.extraction == registry::Extraction::Docling {
+        return docling_text(target, pdf_path, body, origin, retrieved);
+    }
     let txt_path = target.dir.join(format!("{}.txt", target.name));
     let chosen = match target.extraction {
         registry::Extraction::Docling => unreachable!("handled above"),
         registry::Extraction::Plain => pdf::choose_text(
             pdf::extract_text(body),
-            &pdf_path,
+            pdf_path,
             &target.title,
             target.pdftotext,
             pdf::PDFTOTEXT_TIMEOUT,
@@ -5080,7 +5226,7 @@ fn extract_pdf(
         // Only pdftotext keeps the layout: no fallback to pdf-extract.
         registry::Extraction::Layout => pdf::pdftotext(
             target.pdftotext,
-            &pdf_path,
+            pdf_path,
             true,
             pdf::PDFTOTEXT_TIMEOUT,
             pdf::PDFTOTEXT_MAX_OUTPUT,
@@ -5132,7 +5278,10 @@ fn extract_pdf(
     };
     saved.set_extraction(target.extraction);
     saved.set_pdf_sha256(http::sha256_hex(body));
-    Ok(Saved::Text(saved))
+    Ok(Saved::Text {
+        text: saved,
+        staged_pdf: None,
+    })
 }
 
 struct VerifyOptions {
@@ -5552,12 +5701,12 @@ mod tests {
         assert!(refs.get("since_applied").is_none());
         assert!(refs.get("sort").is_none());
 
-        // Serializes cleanly as an `rf.search/1` JSONL record.
+        // Serializes cleanly as an `rf.papers-search/1` JSONL record.
         let entry =
             searchlog::Entry::new("openalex", "2406.16964", oa, &[], &seen::Index::default());
         let parsed: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&entry).unwrap()).unwrap();
-        assert_eq!(parsed["schema"], "rf.search/1");
+        assert_eq!(parsed["schema"], "rf.papers-search/1");
         assert_eq!(parsed["source"], "openalex");
         assert_eq!(parsed["params"]["since"], "2025-01-01");
         assert_eq!(
@@ -7944,7 +8093,7 @@ mod tests {
             pdf.as_bytes(),
             "https://example.org/lay.pdf",
         );
-        let Ok(Saved::Text(text)) = saved else {
+        let Ok(Saved::Text { text, .. }) = saved else {
             panic!("expected a text");
         };
         assert_eq!(text.extraction(), Ok(Some(registry::Extraction::Layout)));
@@ -7991,7 +8140,7 @@ mod tests {
                 docling: &[],
             };
             let saved = save_pdf(&target, pdf.as_bytes(), "https://example.org/ctl.pdf");
-            let Ok(Saved::Text(text)) = saved else {
+            let Ok(Saved::Text { text, .. }) = saved else {
                 panic!("expected a text");
             };
             let staged = derivative::pending(&dir.join("ctl.txt"));
@@ -8023,14 +8172,19 @@ mod tests {
             docling: &[],
         };
         let pdf = tiny_pdf("Synthetic Order Paper");
-        let Ok(Saved::Text(text)) = save_pdf(&target, pdf.as_bytes(), "https://example.org/5.pdf")
+        let Ok(Saved::Text { text, staged_pdf }) =
+            save_pdf(&target, pdf.as_bytes(), "https://example.org/5.pdf")
         else {
             panic!("expected a text");
         };
         let txt = dir.join("texts/5.txt");
+        let pdf_file = dir.join("texts/5.pdf");
         let sidecar = dir.join("texts/5.json");
+        assert_eq!(staged_pdf.as_deref(), Some(pdf_file.as_path()));
         assert!(!txt.exists(), "the text waits for its record");
         assert!(derivative::pending(&txt).exists());
+        assert!(!pdf_file.exists(), "the PDF waits for its record");
+        assert!(derivative::pending(&pdf_file).exists());
         let entry = registry::Reference::new("5".into());
         let options = ReadOptions {
             reference: None,
@@ -8052,7 +8206,10 @@ mod tests {
             &sidecar,
             &txt,
             text.clone(),
-            true,
+            Staged {
+                text: true,
+                pdf: staged_pdf,
+            },
         );
         assert!(stopped.is_err());
         assert!(!txt.exists(), "no text without a record");
@@ -8060,12 +8217,117 @@ mod tests {
             !derivative::pending(&txt).exists(),
             "the staged text is removed"
         );
+        assert!(!pdf_file.exists(), "no PDF left after a failed step");
+        assert!(
+            !derivative::pending(&pdf_file).exists(),
+            "the staged PDF is removed"
+        );
         assert!(!sidecar.exists());
 
-        let Ok(Saved::Text(text)) = save_pdf(&target, pdf.as_bytes(), "https://example.org/5.pdf")
+        // An existing PDF stays untouched byte-for-byte when a re-read fails.
+        std::fs::write(&pdf_file, b"earlier-pdf-bytes").unwrap();
+        let Ok(Saved::Text {
+            text: retry_text,
+            staged_pdf: retry_pdf,
+        }) = save_pdf(&target, pdf.as_bytes(), "https://example.org/5.pdf")
         else {
             panic!("expected a text");
         };
+        assert_eq!(retry_pdf.as_deref(), Some(pdf_file.as_path()));
+        assert_eq!(
+            std::fs::read(&pdf_file).unwrap(),
+            b"earlier-pdf-bytes",
+            "existing PDF must not be overwritten before commit"
+        );
+        let stopped2 = finish_text(
+            &config,
+            &options,
+            Some(&entry),
+            &sidecar,
+            &txt,
+            retry_text,
+            Staged {
+                text: true,
+                pdf: retry_pdf,
+            },
+        );
+        assert!(stopped2.is_err());
+        assert_eq!(
+            std::fs::read(&pdf_file).unwrap(),
+            b"earlier-pdf-bytes",
+            "existing PDF stays intact after failure"
+        );
+        assert!(!derivative::pending(&pdf_file).exists());
+
+        // A stale `<name>.pdf.tmp` from a prior crash is never committed over
+        // an existing PDF when this run did not stage a PDF (neither when
+        // reusing a recorded text nor when the PDF is unchanged).
+        std::fs::write(
+            &config.registry,
+            registry::render(std::slice::from_ref(&entry)),
+        )
+        .unwrap();
+        std::fs::write(&pdf_file, pdf.as_bytes()).unwrap();
+        let stale_pdf_tmp = derivative::pending(&pdf_file);
+        std::fs::write(&stale_pdf_tmp, b"stale-crashed-pdf").unwrap();
+        assert_eq!(
+            finish_text(
+                &config,
+                &options,
+                Some(&entry),
+                &sidecar,
+                &txt,
+                text.clone(),
+                Staged::default(),
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            std::fs::read(&pdf_file).unwrap(),
+            pdf.as_bytes(),
+            "reused text must not commit stale .pdf.tmp"
+        );
+        assert!(stale_pdf_tmp.exists(), "stale .pdf.tmp left untouched");
+        let Ok(Saved::Text {
+            text: same_pdf_text,
+            staged_pdf: same_pdf_staged,
+        }) = save_pdf(&target, pdf.as_bytes(), "https://example.org/5.pdf")
+        else {
+            panic!("expected a text");
+        };
+        assert_eq!(same_pdf_staged, None, "unchanged PDF must not be staged");
+        assert_eq!(
+            finish_text(
+                &config,
+                &options,
+                Some(&entry),
+                &sidecar,
+                &txt,
+                same_pdf_text,
+                Staged {
+                    text: true,
+                    pdf: same_pdf_staged,
+                },
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            std::fs::read(&pdf_file).unwrap(),
+            pdf.as_bytes(),
+            "unchanged PDF run must not commit stale .pdf.tmp"
+        );
+        assert!(stale_pdf_tmp.exists());
+        std::fs::remove_file(&stale_pdf_tmp).unwrap();
+        std::fs::remove_file(&pdf_file).unwrap();
+        std::fs::remove_file(&txt).unwrap();
+        std::fs::remove_file(&sidecar).unwrap();
+
+        let Ok(Saved::Text { text, staged_pdf }) =
+            save_pdf(&target, pdf.as_bytes(), "https://example.org/5.pdf")
+        else {
+            panic!("expected a text");
+        };
+        assert_eq!(staged_pdf.as_deref(), Some(pdf_file.as_path()));
         std::fs::write(
             &config.registry,
             registry::render(std::slice::from_ref(&entry)),
@@ -8079,10 +8341,16 @@ mod tests {
                 &sidecar,
                 &txt,
                 text.clone(),
-                true
+                Staged {
+                    text: true,
+                    pdf: staged_pdf,
+                },
             ),
             Ok(true)
         );
+        assert!(pdf_file.exists(), "staged PDF committed into place");
+        assert_eq!(std::fs::read(&pdf_file).unwrap(), pdf.as_bytes());
+        assert!(!derivative::pending(&pdf_file).exists());
         assert_eq!(
             http::sha256_hex(&std::fs::read(&txt).unwrap()),
             text.sha256,
@@ -8432,9 +8700,102 @@ mod tests {
         let good = text(http::sha256_hex(b"synthetic text"));
         assert_eq!(
             existing_text(&config, std::slice::from_ref(&good)),
-            Some(good)
+            Ok(Some(good))
         );
-        assert_eq!(existing_text(&config, &[text("00".into())]), None);
+        assert_eq!(existing_text(&config, &[text("00".into())]), Ok(None));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let p = root.join("sources/text/7.txt");
+            let docling_p = root.join("sources/text/7.docling.md");
+            std::fs::write(&docling_p, "synthetic docling").unwrap();
+            let mut docling_rec = registry::Text {
+                path: "sources/text/7.docling.md".into(),
+                sha256: http::sha256_hex(b"synthetic docling"),
+                origin: Some("https://example.org/7.pdf".into()),
+                retrieved: None,
+                extra: Default::default(),
+            };
+            docling_rec.set_extraction(registry::Extraction::Docling);
+            let mut entry = registry::Reference::new("7".into());
+            entry.ids.url = Some("https://example.org/7.pdf".into());
+            entry.texts = vec![text("00".into()), docling_rec];
+            std::fs::create_dir_all(config.registry.parent().unwrap()).unwrap();
+            std::fs::write(
+                &config.registry,
+                registry::render(std::slice::from_ref(&entry)),
+            )
+            .unwrap();
+
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+            std::fs::set_permissions(&docling_p, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // Probe readability while mode is 0o000 before restoring 0o644.
+            let probe_err = std::fs::read(&p).err();
+            let docling_probe_err = std::fs::read(&docling_p).err();
+            let res = existing_text(&config, &[text("00".into())]);
+            let read_plain = read(
+                &Http::new(),
+                &config,
+                &ReadOptions {
+                    reference: None,
+                    file: None,
+                    origin: None,
+                    key: Some("7".into()),
+                    out: Some(root.join("sources/text")),
+                    record: false,
+                    force: false,
+                    extraction: None,
+                    browser: false,
+                },
+                "papers-no-such-pdftotext",
+            );
+            let read_docling_res = read(
+                &Http::new(),
+                &config,
+                &ReadOptions {
+                    reference: None,
+                    file: None,
+                    origin: None,
+                    key: Some("7".into()),
+                    out: Some(root.join("sources/text")),
+                    record: false,
+                    force: false,
+                    extraction: Some(registry::Extraction::Docling),
+                    browser: false,
+                },
+                "papers-no-such-pdftotext",
+            );
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644));
+            let _ = std::fs::set_permissions(&docling_p, std::fs::Permissions::from_mode(0o644));
+
+            if let Some(io_err) = probe_err {
+                let cause = io_err.to_string();
+                let err = res.expect_err("unreadable recorded text must return Err");
+                assert!(err.contains("7.txt"), "{err}");
+                assert!(err.contains(&cause), "{err}");
+
+                let read_err = read_plain
+                    .as_ref()
+                    .expect_err("read must fail on unreadable recorded text");
+                assert!(read_err.contains("7.txt"), "{read_err}");
+                assert!(read_err.contains(&cause), "{read_err}");
+                assert_eq!(exit_code(read_plain), ExitCode::from(2));
+                assert_eq!(std::fs::read_to_string(&p).unwrap(), "synthetic text");
+            }
+            if let Some(io_err) = docling_probe_err {
+                let cause = io_err.to_string();
+                let docling_err = read_docling_res
+                    .as_ref()
+                    .expect_err("read --extraction docling must fail on unreadable recorded text");
+                assert!(docling_err.contains("7.docling.md"), "{docling_err}");
+                assert!(docling_err.contains(&cause), "{docling_err}");
+                assert_eq!(exit_code(read_docling_res), ExitCode::from(2));
+                assert_eq!(
+                    std::fs::read_to_string(&docling_p).unwrap(),
+                    "synthetic docling"
+                );
+            }
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -8903,7 +9264,7 @@ mod tests {
         let heads = server.join().unwrap();
         assert!(heads.last().unwrap().starts_with("GET /files/paper.pdf "));
         match saved {
-            Some(Saved::Text(t)) => {
+            Some(Saved::Text { text: t, .. }) => {
                 assert_eq!(
                     t.origin.as_deref(),
                     Some(format!("{base}/files/paper.pdf").as_str())

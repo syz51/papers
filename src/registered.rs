@@ -12,8 +12,11 @@ use crate::registry::Reference;
 pub struct TextState {
     /// Relative to the project root.
     pub path: String,
-    /// `ok`, `missing`, or `changed` (the file's sha256 is not the recorded one).
+    /// `ok`, `missing`, `changed` (the file's sha256 is not the recorded one),
+    /// or `unreadable` (a read error other than NotFound).
     pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// A registry entry as the commands report it.
@@ -32,13 +35,18 @@ impl Registered {
         let texts = r
             .texts
             .iter()
-            .map(|t| TextState {
-                path: t.path.clone(),
-                state: match std::fs::read(config.root.join(&t.path)) {
-                    Ok(bytes) if http::sha256_hex(&bytes) == t.sha256 => "ok",
-                    Ok(_) => "changed",
-                    Err(_) => "missing",
-                },
+            .map(|t| {
+                let (state, error) = match std::fs::read(config.root.join(&t.path)) {
+                    Ok(bytes) if http::sha256_hex(&bytes) == t.sha256 => ("ok", None),
+                    Ok(_) => ("changed", None),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => ("missing", None),
+                    Err(e) => ("unreadable", Some(e.to_string())),
+                };
+                TextState {
+                    path: t.path.clone(),
+                    state,
+                    error,
+                }
             })
             .collect();
         Registered {
@@ -57,8 +65,8 @@ impl Registered {
     /// text: <path>
     /// ```
     ///
-    /// One `text:` line per recorded text; ` (missing)` or ` (changed)`
-    /// follows a path whose file is not the recorded one.
+    /// One `text:` line per recorded text; ` (missing)`, ` (changed)`, or
+    /// ` (unreadable: <cause>)` follows a path whose file is not the recorded one.
     pub fn block(&self) -> String {
         let mut out = format!(
             "registered: key {} · depth {}",
@@ -71,7 +79,9 @@ impl Registered {
         out += &format!(" · {}", self.title.as_deref().unwrap_or("(no title)"));
         for t in &self.texts {
             out += &format!("\ntext: {}", t.path);
-            if t.state != "ok" {
+            if let Some(err) = &t.error {
+                out += &format!(" ({}: {err})", t.state);
+            } else if t.state != "ok" {
                 out += &format!(" ({})", t.state);
             }
         }
@@ -142,5 +152,38 @@ mod tests {
             seen_line(&["87".into(), "lee2026".into()]).unwrap(),
             "seen: key 87, key lee2026"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn block_reports_unreadable_text_with_cause_not_missing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("papers-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("texts")).unwrap();
+        std::fs::write(dir.join("research.toml"), "[papers]\n").unwrap();
+        let unreadable = dir.join("texts/secret.txt");
+        std::fs::write(&unreadable, "secret").unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let config = Config::load(Some(&dir.join("research.toml")), &dir).unwrap();
+        let mut r = Reference::new("99".into());
+        r.title = Some("Unreadable Text".into());
+        r.texts = vec![Text {
+            path: "texts/secret.txt".into(),
+            sha256: http::sha256_hex(b"secret"),
+            origin: None,
+            retrieved: None,
+            extra: serde_json::Map::new(),
+        }];
+        let reg = Registered::new(&config, &r);
+        let block = reg.block();
+        let _ = std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::remove_dir_all(&dir);
+        if reg.texts[0].state != "ok" {
+            assert_eq!(reg.texts[0].state, "unreadable");
+            assert!(reg.texts[0].error.is_some());
+            assert!(block.contains("(unreadable:"), "{block}");
+            assert!(!block.contains("(missing)"), "{block}");
+        }
     }
 }
