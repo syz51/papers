@@ -12,6 +12,8 @@ const TEXT: &str = "A Synthetic Title\n\nAbstract\nWe train a parser on the Penn
 /// standard input, then prints `reply.jsonl` and exits with the code in
 /// `exit-code`, else 0.
 const STUB: &str = r#"#!/bin/sh
+PATH="${PATH:+$PATH:}/usr/bin:/bin"
+export PATH
 dir=$(dirname "$0")
 for a in "$@"; do printf '%s\n' "$a"; done > "$dir/args"
 pwd > "$dir/cwd"
@@ -450,8 +452,11 @@ fn default_card_command_uses_agy_and_falls_back_to_home_local_bin() {
     )
     .unwrap();
 
-    // Put an executable stub at $HOME/.local/bin/agy and omit it from PATH,
+    // Put an executable stub at $HOME/.local/bin/agy and point PATH at an
+    // empty directory (not /usr/bin:/bin, which may hold a system `agy`),
     // so papers must resolve the ~/.local/bin/agy fallback automatically.
+    let empty_bin = p.dir.join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
     let home = p.dir.join("fake-home");
     let local_bin = home.join(".local/bin");
     std::fs::create_dir_all(&local_bin).unwrap();
@@ -466,7 +471,7 @@ fn default_card_command_uses_agy_and_falls_back_to_home_local_bin() {
         .args(["card", "--key", "4"])
         .current_dir(&p.dir)
         .env("HOME", &home)
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", &empty_bin)
         .output()
         .expect("run papers");
     assert!(out.status.success(), "{}", shown(&out));
@@ -491,11 +496,13 @@ fn default_card_command_uses_agy_and_falls_back_to_home_local_bin() {
     perms.set_mode(0o755);
     std::fs::set_permissions(&cwd_stub, perms).unwrap();
     std::fs::write(local_bin.join("reply.jsonl"), preflight_reply(100, 200)).unwrap();
+    let relative_path =
+        std::env::join_paths([std::path::Path::new(""), empty_bin.as_path()]).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_papers"))
         .args(["card", "--preflight"])
         .current_dir(&p.dir)
         .env("HOME", &home)
-        .env("PATH", ":/usr/bin:/bin")
+        .env("PATH", &relative_path)
         .output()
         .expect("run papers");
     assert!(out.status.success(), "{}", shown(&out));
@@ -514,6 +521,8 @@ fn legacy_claude_config_key_and_tilde_expansion_still_work() {
     use std::os::unix::fs::PermissionsExt;
 
     let p = project("legacy-tilde", true);
+    let empty_bin = p.dir.join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
     let home = p.dir.join("fake-home");
     let bin = home.join(".local/bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -534,7 +543,7 @@ fn legacy_claude_config_key_and_tilde_expansion_still_work() {
         .args(["card", "--key", "4"])
         .current_dir(&p.dir)
         .env("HOME", &home)
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", &empty_bin)
         .output()
         .expect("run papers");
     assert!(out.status.success(), "{}", shown(&out));
