@@ -9,6 +9,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::file_lock::FileLock;
+
 pub const SCHEMA: &str = "rf.reference/1";
 const SCHEMA_FAMILY: &str = "rf.reference/";
 
@@ -345,14 +347,13 @@ pub fn update<T>(
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    let lock = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(&lock_path)
         .map_err(|e| format!("{}: {e}", lock_path.display()))?;
-    lock.lock()
-        .map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    let _lock = FileLock::lock(file).map_err(|e| format!("{}: {e}", lock_path.display()))?;
     let mut records = load(path)?.unwrap_or_default();
     let out = change(&mut records)?;
     save(path, &mut records)?;

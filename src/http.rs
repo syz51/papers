@@ -9,7 +9,7 @@
 //! adding to a rate limit instead of each retrying into it.
 
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -17,6 +17,8 @@ use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ureq::http::Uri;
+
+use crate::file_lock::FileLock;
 
 /// arXiv API terms: at most one request every 3 seconds (also applied to arxiv.org).
 const ARXIV_INTERVAL_MS: u128 = 3_000;
@@ -901,19 +903,20 @@ fn throttle_in<T>(
 ) -> Result<T, String> {
     let path = dir.join(lock_file_name(host));
     let context = |e: std::io::Error| format!("throttle file {}: {e}", path.display());
-    let mut file: File = OpenOptions::new()
+    let mut file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(&path)
         .map_err(context)?;
-    match budget {
-        None => file.lock().map_err(context)?,
+    let mut lock = match budget {
+        None => FileLock::lock(file).map_err(context)?,
         Some((b, site, url)) => loop {
-            match file.try_lock() {
-                Ok(()) => break,
-                Err(TryLockError::WouldBlock) => {
+            match FileLock::try_lock(file).map_err(context)? {
+                Ok(lock) => break lock,
+                Err(f) => {
+                    file = f;
                     let rem = b.remaining();
                     if rem.is_zero() {
                         return Err(format!(
@@ -925,12 +928,11 @@ fn throttle_in<T>(
                     }
                     sleep(rem.min(Duration::from_millis(50)));
                 }
-                Err(TryLockError::Error(e)) => return Err(context(e)),
             }
         },
-    }
+    };
     let mut last = String::new();
-    file.read_to_string(&mut last).map_err(context)?;
+    lock.read_to_string(&mut last).map_err(context)?;
     if let Ok(last) = last.trim().parse::<u128>() {
         let elapsed = now_ms().saturating_sub(last);
         if elapsed < min {
@@ -939,7 +941,6 @@ fn throttle_in<T>(
             if let Some((b, site, url)) = budget
                 && wait > b.remaining()
             {
-                let _ = file.unlock();
                 return Err(format!(
                     "{site} is busy or rate-limiting papers: waiting {}s to send {url} \
                      would exceed the {}s wait limit (--max-wait); rate-limited, re-run later",
@@ -951,10 +952,9 @@ fn throttle_in<T>(
         }
     }
     let out = request();
-    file.set_len(0).map_err(context)?;
-    file.seek(SeekFrom::Start(0)).map_err(context)?;
-    write!(file, "{}", now_ms()).map_err(context)?;
-    file.unlock().map_err(context)?;
+    lock.set_len(0).map_err(context)?;
+    lock.seek(SeekFrom::Start(0)).map_err(context)?;
+    write!(lock, "{}", now_ms()).map_err(context)?;
     Ok(out)
 }
 
@@ -1648,7 +1648,7 @@ mod tests {
             .truncate(false)
             .open(&lock_path)
             .unwrap();
-        holder.lock().unwrap();
+        let holder = FileLock::lock(holder).unwrap();
         let budget = WaitBudget::new(Duration::from_millis(150));
         let start = Instant::now();
         let err = throttle_in(
@@ -1661,8 +1661,36 @@ mod tests {
         .unwrap_err();
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(err.contains("--max-wait"), "{err}");
-        holder.unlock().unwrap();
+        drop(holder);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn throttle_in_unlocks_on_panic() {
+        let dir =
+            std::env::temp_dir().join(format!("papers-throttle-panic-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let panicked = std::panic::catch_unwind(|| {
+            let _ = throttle_in(&dir, "panic.example", 0, None, || -> () {
+                panic!("simulated request panic");
+            });
+        });
+        assert!(panicked.is_err());
+
+        let lock_path = dir.join(lock_file_name("panic.example"));
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        let guard = match FileLock::try_lock(probe).unwrap() {
+            Ok(guard) => guard,
+            Err(_) => panic!("throttle lock remained held after panic"),
+        };
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
