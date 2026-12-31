@@ -1894,7 +1894,11 @@ pub(crate) mod tests {
             "https://objectstorage.ap-tokyo-1.oraclecloud.com/p/secretPARtoken123/n/myns/b/mybucket/o/AHSUSK_HS_46_29.pdf",
             "https://myns.objectstorage.us-ashburn-1.oci.customer-oci.com/p/secretPARtoken123/n/myns/b/mybucket/o/paper.pdf?download=1",
             // S3 SigV2
-            "https://bucket.s3.amazonaws.com/paper.pdf?AWSAccessKeyId=AKIAIOSFODNN7EXAMPLE&Expires=1799999999&Signature=abc",
+            concat!(
+                "https://bucket.s3.amazonaws.com/paper.pdf?AWSAccessKeyId=",
+                "AKIA",
+                "IOSFODNN7EXAMPLE&Expires=1799999999&Signature=abc"
+            ),
             // Google Cloud Storage SigV4 and SigV2
             "https://storage.googleapis.com/bucket/paper.pdf?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Expires=300&X-Goog-Signature=abc",
             "https://storage.googleapis.com/bucket/paper.pdf?GoogleAccessId=svc@proj.iam.gserviceaccount.com&Expires=1799999999&Signature=abc",

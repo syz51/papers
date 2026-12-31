@@ -1223,21 +1223,21 @@ mod tests {
     fn lock_dir_is_per_user_and_ignores_tmpdir() {
         let os = |s: &str| Some(OsString::from(s));
         assert_eq!(
-            choose_lock_dir(os("/shared/locks"), os("/home/u"), None, true),
+            choose_lock_dir(os("/shared/locks"), os("/tmp/u"), None, true),
             LockDir::Explicit("/shared/locks".into())
         );
         assert_eq!(
-            choose_lock_dir(None, os("/home/u"), os("/x/cache"), true),
-            LockDir::Cache("/home/u/Library/Caches/papers-research-tool".into())
+            choose_lock_dir(None, os("/tmp/u"), os("/x/cache"), true),
+            LockDir::Cache("/tmp/u/Library/Caches/papers-research-tool".into())
         );
         assert_eq!(
-            choose_lock_dir(None, os("/home/u"), os("/x/cache"), false),
+            choose_lock_dir(None, os("/tmp/u"), os("/x/cache"), false),
             LockDir::Cache("/x/cache/papers-research-tool".into())
         );
         // A relative XDG_CACHE_HOME is invalid per the spec and ignored.
         assert_eq!(
-            choose_lock_dir(None, os("/home/u"), os("rel/cache"), false),
-            LockDir::Cache("/home/u/.cache/papers-research-tool".into())
+            choose_lock_dir(None, os("/tmp/u"), os("rel/cache"), false),
+            LockDir::Cache("/tmp/u/.cache/papers-research-tool".into())
         );
         assert_eq!(choose_lock_dir(None, None, None, false), LockDir::Unknown);
         assert_eq!(
