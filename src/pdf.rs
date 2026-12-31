@@ -933,15 +933,7 @@ pub fn run_with_input(
     // everything cannot block on a full output pipe. A program that exits
     // without reading it all ends the write with a broken pipe, which is not
     // an error here: its exit status says how it went.
-    let writer = input.map(|bytes| {
-        let mut stdin = child
-            .stdin
-            .take()
-            .expect("stdin is piped when input is given");
-        std::thread::spawn(move || {
-            let _ = std::io::Write::write_all(&mut stdin, &bytes);
-        })
-    });
+    let writer = input.map(|bytes| write_input(child.stdin.take(), bytes));
     let stdout = read_limited(child.stdout.take(), max_output + 1);
     let stderr = read_tail(child.stderr.take(), STDERR_LIMIT as usize);
     let deadline = Instant::now() + timeout;
@@ -974,7 +966,18 @@ pub fn run_with_input(
         }
     };
     if let Some(writer) = writer {
-        let _ = writer.join();
+        let wait = drain_deadline.saturating_duration_since(Instant::now());
+        match writer.recv_timeout(wait) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return Err(format!(
+                    "{program} exited ({status}), but a child process held its stdin pipe open past 2s"
+                ));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(format!("{program} stdin writer disconnected"));
+            }
+        }
     }
     let (out, err) = (joined("stdout", stdout)?, joined("stderr", stderr)?);
     if out.len() as u64 > max_output {
@@ -988,6 +991,22 @@ pub fn run_with_input(
         });
     }
     Ok(out)
+}
+
+/// Writes `bytes` to a child's piped standard input on a new thread, closing
+/// the pipe before signalling completion.
+fn write_input(
+    pipe: Option<impl std::io::Write + Send + 'static>,
+    bytes: Vec<u8>,
+) -> std::sync::mpsc::Receiver<()> {
+    let mut pipe = pipe.expect("stdin is piped when input is given");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = pipe.write_all(&bytes);
+        drop(pipe);
+        let _ = tx.send(());
+    });
+    rx
 }
 
 /// Reads at most `limit` bytes of a child's piped output on a new thread.
@@ -2118,6 +2137,36 @@ pub(crate) mod tests {
             elapsed < Duration::from_secs(6),
             "expected bounded drain, took {elapsed:?}"
         );
+        assert!(err.contains("pipe"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_input_bounds_grandchild_holding_stdin() {
+        let mut cmd = Command::new("sh");
+        // POSIX `sh` redirects stdin of `&` jobs to `/dev/null` before
+        // explicit redirections, so duplicate stdin to fd 3 first so the
+        // grandchild genuinely inherits the stdin pipe while closing stdout
+        // and stderr.
+        cmd.args([
+            "-c",
+            "exec 3<&0; (exec sleep 10) <&3 3<&- >/dev/null 2>&1 &",
+        ]);
+        let start = Instant::now();
+        let err = run_with_input(
+            "stub-agy",
+            cmd,
+            Some(vec![b'x'; 2 * 1024 * 1024]),
+            Duration::from_secs(10),
+            1024 * 1024,
+        )
+        .unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "expected bounded stdin drain, took {elapsed:?}"
+        );
+        assert!(err.contains("stdin"), "{err}");
         assert!(err.contains("pipe"), "{err}");
     }
 }
