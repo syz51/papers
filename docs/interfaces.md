@@ -18,7 +18,7 @@ text: <path>
 - Line 1 is always present. `<depth>` is the entry's `depth`, or `unknown` when it has none. `<title>` is the entry's title, or `(no title)`.
 - When the entry is a duplicate, line 1 is `registered: key <key> · depth <depth> · duplicate of <key> · <title>`.
 - One `text:` line follows for each text in the entry's `texts`, in recorded order. `<path>` is relative to the project root.
-- ` (missing)` follows the path when the file does not exist. ` (changed)` follows it when the file's sha256 is not the recorded one. A path with no suffix is a file with the recorded sha256.
+- ` (missing)` follows the path when the file does not exist. ` (changed)` follows it when the file's sha256 is not the recorded one. ` (unreadable: <cause>)` follows it when reading the file fails for another reason (for example permission denied or an I/O error). A path with no suffix is a file with the recorded sha256.
 - The separator is ` · ` (space, U+00B7, space). The title is last, so it may contain the separator.
 
 ### `fetch`
@@ -27,7 +27,7 @@ text: <path>
 - With the global `--refresh`, `fetch` prints the block and a blank line, then fetches and prints the metadata as for any other input.
 - Fetched metadata includes the abstract in text output by default (`--no-abstract` omits it; `--abstract` is accepted as a hidden no-op; `--json` always includes `abstract`).
 - `fetch --title <title>` does the same when an entry has the same normalised title.
-- With `--json`, the block is the line `{"input": <input>, "registered": {"key", "title", "depth", "duplicate_of", "texts": [{"path", "state"}]}}`. `state` is `ok`, `missing` or `changed`.
+- With `--json`, the block is the line `{"input": <input>, "registered": {"key", "title", "depth", "duplicate_of", "texts": [{"path", "state"}]}}`. `state` is `ok`, `missing`, `changed` or `unreadable`. When `state` is `unreadable`, the text object also includes `"error": <cause>` (the read error message); `error` is omitted for other states.
 
 ### `read`
 
@@ -243,7 +243,7 @@ A table is a GitHub-style pipe table outside fenced code (```` ``` ```` or `~~~`
 | Field | Meaning |
 | --- | --- |
 | `abstract` | The work's abstract as the source gives it, as one string with single spaces and no line breaks. The field is absent when no abstract is recorded. It is never `null` or empty. |
-| `abstract_source` | Where the abstract is from: `arxiv:<id>v<n>` (the version asked for) or `openalex:<W id>`. It is present exactly when `abstract` is. |
+| `abstract_source` | Where the abstract is from: `arxiv:<id>v<n>` (the version asked for), `openalex:<W id>`, or `bibtex` (emitted by `claimcheck init --bib` since claimcheck 0.17.0). It is present exactly when `abstract` is. |
 
 - An entry with an arXiv id gets the abstract from arXiv, in the entry's recorded `version` when it has one, else the latest. Any other entry with a DOI or an OpenAlex id gets it from OpenAlex. An entry with none of these is skipped.
 - The command sends only the arXiv id, the DOI or the OpenAlex id. It downloads no PDF. It changes no other field and no entry order, under the registry's lock.
