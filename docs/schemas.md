@@ -20,7 +20,7 @@ Optional fields that `papers` adds to the contract:
 | `texts[].extraction` | How the text was extracted from its PDF: `plain`, `layout` (`pdftotext -layout`) or `docling` (Docling's Markdown, the entry's second text). It is omitted for texts attached by hand without `--extraction` and for texts recorded before `papers` added it; `read` treats those as `plain`. Another value, such as one a later version writes, is kept as it is; `read` does not re-extract such a text without `--extraction`. |
 | `texts[].pdf_sha256` | The sha256 of the PDF that `read` extracted the text from, saved beside the text as `<name>.pdf`. It is omitted for texts attached by hand and for texts recorded before `papers` added it; `registry record-pdfs` adds it to those whose saved PDF reproduces the text. |
 | `texts[].extractor` | For a Docling text: `docling <version>`, the Docling version that converted the PDF. |
-| `abstract`, `abstract_source` | The work's abstract as one string with single spaces, and where it is from (`arxiv:<id>v<n>` or `openalex:<W id>`). Both are absent when no abstract is recorded. [`registry abstracts`](commands.md#registry-abstracts) adds them. |
+| `abstract`, `abstract_source` | The work's abstract as one string with single spaces, and where it is from (`arxiv:<id>v<n>`, `openalex:<W id>`, or `bibtex`, emitted by `claimcheck init --bib` since claimcheck 0.17.0). Both are absent when no abstract is recorded. [`registry abstracts`](commands.md#registry-abstracts) adds them. |
 
 Fields that `papers` does not know are kept when it rewrites the registry, in entries and in `texts` objects.
 
