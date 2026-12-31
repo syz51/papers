@@ -16,6 +16,7 @@ mod config;
 mod crossref;
 mod derivative;
 mod docling;
+mod file_lock;
 mod finding;
 mod graph;
 mod http;

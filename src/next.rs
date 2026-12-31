@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalogue;
 use crate::config::Config;
+use crate::file_lock::FileLock;
 use crate::registry::{self, Reference};
 use crate::worktree::{self, Location};
 
@@ -85,7 +86,7 @@ fn reservation_path(config: &Config, notices: &mut Vec<String>) -> Result<PathBu
     }
 }
 
-fn acquire_lock(path: &Path) -> Result<File, String> {
+fn acquire_lock(path: &Path) -> Result<FileLock, String> {
     let lock_path = {
         let mut name = path.file_name().unwrap_or_default().to_os_string();
         name.push(".lock");
@@ -100,9 +101,7 @@ fn acquire_lock(path: &Path) -> Result<File, String> {
         .write(true)
         .open(&lock_path)
         .map_err(|e| format!("{}: {e}", lock_path.display()))?;
-    file.lock()
-        .map_err(|e| format!("{}: {e}", lock_path.display()))?;
-    Ok(file)
+    FileLock::lock(file).map_err(|e| format!("{}: {e}", lock_path.display()))
 }
 
 fn load_reserved(path: &Path) -> Result<Reserved, String> {
