@@ -1546,23 +1546,14 @@ fn cite_docs(config: &config::Config, o: &CiteOptions) -> Result<bool, String> {
         None => Vec::new(),
     };
     // Every copy is staged before any is moved into place, so a failed write
-    // leaves no mix of old and new outputs.
-    let mut staged = Vec::new();
+    // leaves no mix of old and new outputs, and any write or rename error
+    // drops and removes every remaining uncommitted temporary file.
+    let mut staged: Vec<derivative::StagedFile> = Vec::with_capacity(targets.len());
     for (target, (_, text)) in targets.iter().zip(&rewritten) {
-        let mut name = target.file_name().unwrap_or_default().to_os_string();
-        name.push(format!(".papers-tmp-{}", std::process::id()));
-        let tmp = target.with_file_name(name);
-        if let Err(e) = std::fs::write(&tmp, text) {
-            for (tmp, _) in &staged {
-                let _ = std::fs::remove_file(tmp);
-            }
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("{}: {e}", tmp.display()));
-        }
-        staged.push((tmp, target));
+        staged.push(derivative::stage(target, text.as_bytes())?);
     }
-    for (tmp, target) in &staged {
-        std::fs::rename(tmp, target).map_err(|e| format!("{}: {e}", target.display()))?;
+    for file in staged {
+        file.commit()?;
     }
     let by_key: HashMap<&str, &registry::Reference> =
         records.iter().map(|r| (r.key.as_str(), r)).collect();
@@ -9752,5 +9743,140 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         let _ = std::fs::remove_dir_all(&ext_cache);
         let _ = std::fs::remove_dir_all(&flag_cache);
+    }
+
+    #[test]
+    fn cite_out_stages_atomically_and_cleans_up_temps_on_write_and_rename_errors() {
+        let leftover_temps = |dir: &Path| -> Vec<String> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    (name.ends_with(".tmp") || name.contains(".papers-tmp-")).then_some(name)
+                })
+                .collect()
+        };
+
+        let (dir, config) = registered_project("cite-out-staging");
+        let docs_dir = dir.join("docs");
+        std::fs::create_dir_all(&docs_dir).unwrap();
+        let doc_a = docs_dir.join("a.md");
+        let doc_b = docs_dir.join("b.md");
+        let doc_c = docs_dir.join("c.md");
+        std::fs::write(&doc_a, "First [@87].\n").unwrap();
+        std::fs::write(&doc_b, "Second [@87].\n").unwrap();
+        std::fs::write(&doc_c, "Third [@87].\n").unwrap();
+
+        let opts = |docs: Vec<PathBuf>, out: PathBuf| CiteOptions {
+            docs,
+            out: Some(out),
+            patterns: Vec::new(),
+            replace: None,
+            style: cite::Style::Ipsj,
+            json: false,
+        };
+
+        // Happy path: all outputs written with zero leftover temporary files.
+        let out_ok = dir.join("out-ok");
+        assert_eq!(
+            cite_docs(
+                &config,
+                &opts(
+                    vec![doc_a.clone(), doc_b.clone(), doc_c.clone()],
+                    out_ok.clone()
+                ),
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            std::fs::read_to_string(out_ok.join("a.md")).unwrap(),
+            "First [1].\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out_ok.join("b.md")).unwrap(),
+            "Second [1].\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out_ok.join("c.md")).unwrap(),
+            "Third [1].\n"
+        );
+        assert!(
+            leftover_temps(&out_ok).is_empty(),
+            "{:?}",
+            leftover_temps(&out_ok)
+        );
+
+        // Rename failure on the middle file must clean up both its own temp file
+        // and all remaining uncommitted staged temp files (c.md).
+        let out_rename_err = dir.join("out-rename-err");
+        std::fs::create_dir_all(out_rename_err.join("b.md")).unwrap();
+        std::fs::write(out_rename_err.join("b.md/keep"), b"x").unwrap();
+        let err = cite_docs(
+            &config,
+            &opts(
+                vec![doc_a.clone(), doc_b.clone(), doc_c.clone()],
+                out_rename_err.clone(),
+            ),
+        )
+        .unwrap_err();
+        assert!(err.contains("b.md"), "{err}");
+        assert!(!out_rename_err.join("c.md").exists());
+        assert!(
+            leftover_temps(&out_rename_err).is_empty(),
+            "rename failure must not leak staged temp files: {:?}",
+            leftover_temps(&out_rename_err)
+        );
+
+        // Stage/write failure on the second file must clean up the already-staged
+        // first file's temp file and leave zero outputs or temp files.
+        let long_doc = docs_dir.join(format!("{}.md", "x".repeat(250)));
+        if std::fs::write(&long_doc, "Long [@87].\n").is_ok() {
+            let out_stage_err = dir.join("out-stage-err");
+            let err = cite_docs(
+                &config,
+                &opts(vec![doc_a.clone(), long_doc.clone()], out_stage_err.clone()),
+            )
+            .unwrap_err();
+            assert!(!err.is_empty());
+            assert!(!out_stage_err.join("a.md").exists());
+            assert!(
+                leftover_temps(&out_stage_err).is_empty(),
+                "stage failure must clean up earlier staged temp files: {:?}",
+                leftover_temps(&out_stage_err)
+            );
+        }
+
+        // Write failure in a read-only output directory leaves zero temp files.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let out_ro = dir.join("out-ro");
+            std::fs::create_dir_all(&out_ro).unwrap();
+            std::fs::set_permissions(&out_ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_enforced = std::fs::write(out_ro.join(".probe"), b"").is_err();
+            let outcome = if ro_enforced {
+                Some(cite_docs(
+                    &config,
+                    &opts(vec![doc_a.clone()], out_ro.clone()),
+                ))
+            } else {
+                let _ = std::fs::remove_file(out_ro.join(".probe"));
+                None
+            };
+            std::fs::set_permissions(&out_ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if let Some(res) = outcome {
+                let err = res.unwrap_err();
+                assert!(!err.is_empty());
+                assert!(
+                    leftover_temps(&out_ro).is_empty(),
+                    "{:?}",
+                    leftover_temps(&out_ro)
+                );
+            }
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

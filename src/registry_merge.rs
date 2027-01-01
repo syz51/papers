@@ -11,6 +11,7 @@ use std::path::Path;
 
 use serde_json::{Map, Value};
 
+use crate::derivative;
 use crate::registry::{self, Ids, Reference, Source, Text, Verified};
 
 /// Details of an irreconcilable conflict on one registry key.
@@ -113,7 +114,7 @@ pub fn merge_files(base: &Path, ours: &Path, theirs: &Path) -> Result<bool, Stri
         &theirs.display().to_string(),
     )?;
 
-    std::fs::write(ours, result.render()).map_err(|e| format!("{}: {e}", ours.display()))?;
+    derivative::write(ours, result.render().as_bytes())?;
     for (key, fields) in result.conflicts() {
         eprintln!("papers: merge conflict on key {key}: {}", fields.join(", "));
     }
@@ -1031,5 +1032,110 @@ mod tests {
         let dup = vec![sample("a", "A1"), sample("a", "A2")];
         let err = merge_three_way(&[], "base", &dup, "ours.jsonl", &[], "theirs").unwrap_err();
         assert!(err.contains("duplicate key \"a\""), "{err}");
+    }
+
+    fn tmp_files(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.ends_with(".tmp").then_some(name)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn merge_files_overwrites_ours_atomically_without_temp_leftovers() {
+        let dir = std::env::temp_dir().join(format!(
+            "papers-registry-merge-atomic-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let base_path = dir.join("base.jsonl");
+        let ours_path = dir.join("ours.jsonl");
+        let theirs_path = dir.join("theirs.jsonl");
+
+        let base = vec![sample("1", "Base")];
+        let mut ours = base.clone();
+        ours.push(sample("10", "Ten"));
+        let mut theirs = base.clone();
+        theirs.push(sample("2", "Two"));
+
+        let original_ours = registry::render(&ours);
+        std::fs::write(&base_path, registry::render(&base)).unwrap();
+        std::fs::write(&ours_path, &original_ours).unwrap();
+        std::fs::write(&theirs_path, registry::render(&theirs)).unwrap();
+
+        // Keep an open handle to the original `ours` inode before merging.
+        // An atomic rename replaces the directory entry without truncating
+        // the original inode in place.
+        #[cfg(unix)]
+        let mut original_handle = std::fs::File::open(&ours_path).unwrap();
+
+        let clean = merge_files(&base_path, &ours_path, &theirs_path).unwrap();
+        assert!(clean);
+
+        let merged_text = std::fs::read_to_string(&ours_path).unwrap();
+        let merged = registry::parse(&merged_text, "ours").unwrap();
+        let keys: Vec<&str> = merged.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(keys, ["1", "2", "10"]);
+        assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
+
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+
+            let mut from_old_inode = String::new();
+            original_handle.read_to_string(&mut from_old_inode).unwrap();
+            assert_eq!(
+                from_old_inode, original_ours,
+                "original inode must stay intact across atomic rename"
+            );
+        }
+
+        // Conflict path also writes cleanly with zero temp leftovers.
+        let mut ours_conflict = vec![sample("1", "Ours Title")];
+        ours_conflict[0].year = Some(2026);
+        let theirs_conflict = vec![sample("1", "Theirs Title")];
+        std::fs::write(&ours_path, registry::render(&ours_conflict)).unwrap();
+        std::fs::write(&theirs_path, registry::render(&theirs_conflict)).unwrap();
+        let clean = merge_files(&base_path, &ours_path, &theirs_path).unwrap();
+        assert!(!clean);
+        let conflicted = std::fs::read_to_string(&ours_path).unwrap();
+        assert!(conflicted.contains("<<<<<<< ours\n"), "{conflicted}");
+        assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
+
+        // When staging fails (read-only directory), `ours` stays intact with no temp leftovers.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let ro_dir = dir.join("readonly");
+            std::fs::create_dir_all(&ro_dir).unwrap();
+            let ro_ours = ro_dir.join("ours.jsonl");
+            std::fs::write(&ro_ours, &original_ours).unwrap();
+            std::fs::write(&theirs_path, registry::render(&theirs)).unwrap();
+
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_enforced = std::fs::write(ro_dir.join(".probe"), b"").is_err();
+            let outcome = if ro_enforced {
+                Some(merge_files(&base_path, &ro_ours, &theirs_path))
+            } else {
+                let _ = std::fs::remove_file(ro_dir.join(".probe"));
+                None
+            };
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if let Some(res) = outcome {
+                let err = res.unwrap_err();
+                assert!(!err.is_empty());
+                assert_eq!(std::fs::read_to_string(&ro_ours).unwrap(), original_ours);
+                assert!(tmp_files(&ro_dir).is_empty(), "{:?}", tmp_files(&ro_dir));
+            }
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
