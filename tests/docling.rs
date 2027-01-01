@@ -90,6 +90,17 @@ impl Project {
         std::fs::read(self.dir.join(path)).ok()
     }
 
+    fn tmp_files_in_texts(&self) -> Vec<String> {
+        std::fs::read_dir(self.dir.join("sources/text"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.ends_with(".tmp").then_some(name)
+            })
+            .collect()
+    }
+
     fn texts(&self) -> Vec<serde_json::Value> {
         let registry = std::fs::read_to_string(self.dir.join("refs.jsonl")).unwrap();
         let entry: serde_json::Value = serde_json::from_str(registry.trim()).unwrap();
@@ -148,7 +159,11 @@ fn docling_writes_a_second_text_its_manifest_and_entry() {
     assert!(!md.contains(&0), "the NUL byte is dropped");
     let md = String::from_utf8(md).unwrap();
     assert!(md.contains("## 1 Introduction\n") && md.contains("<!-- page -->"));
-    assert!(p.file("sources/text/4.docling.md.tmp").is_none());
+    assert!(
+        p.tmp_files_in_texts().is_empty(),
+        "leftover tmp files: {:?}",
+        p.tmp_files_in_texts()
+    );
     let manifest: serde_json::Value =
         serde_json::from_slice(&p.file("sources/text/4.docling.json").unwrap()).unwrap();
     let texts = p.texts();
@@ -255,12 +270,16 @@ fn a_failed_record_leaves_no_docling_text_or_manifest() {
     assert_eq!(p.calls(), 1);
     for gone in [
         "sources/text/4.docling.md",
-        "sources/text/4.docling.md.tmp",
         "sources/text/4.docling.json",
         "sources/text/4.docling.md.structure.json",
     ] {
         assert!(p.file(gone).is_none(), "{gone} was written");
     }
+    assert!(
+        p.tmp_files_in_texts().is_empty(),
+        "leftover tmp files: {:?}",
+        p.tmp_files_in_texts()
+    );
 }
 
 #[test]
@@ -283,11 +302,15 @@ fn a_failed_manifest_write_undoes_the_record() {
     );
     for gone in [
         "sources/text/4.docling.md",
-        "sources/text/4.docling.md.tmp",
         "sources/text/4.docling.md.structure.json",
     ] {
         assert!(p.file(gone).is_none(), "{gone} was written");
     }
+    assert!(
+        p.tmp_files_in_texts().is_empty(),
+        "leftover tmp files: {:?}",
+        p.tmp_files_in_texts()
+    );
 }
 
 #[test]

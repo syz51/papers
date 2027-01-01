@@ -167,7 +167,7 @@ When an index's metadata is wrong rather than the note, record why in the note's
 - `layout` runs `pdftotext -layout`, which keeps columns and table alignment. It needs Poppler's `pdftotext` on `PATH`; without it, `read` stops with an error before it downloads or extracts anything. When `pdftotext` fails on the PDF, the PDF is kept and no text is written. There is no fallback to `pdf-extract`.
 - `docling` converts the PDF with [Docling](#docling-a-second-text) into a second text, `<name>.docling.md`. The plain or layout text stays as it is.
 
-Write order: a plain or layout text is first written to `<name>.txt.tmp`. `read` then records it in the registry (with `--record`), writes the `<name>.json` manifest, and only then renames the text into place. When a step fails, the steps before it are undone, as for a [Docling text](#docling-a-second-text): a reader never finds a new text without its record.
+Write order: a plain or layout text is first written to a per-process unique sibling temporary file (`<name>.txt.<pid>.<seq>.tmp`). `read` then records it in the registry (with `--record`), writes the `<name>.json` manifest, and only then renames the text into place. When a step fails, the steps before it are undone, as for a [Docling text](#docling-a-second-text): a reader never finds a new text without its record.
 
 Before a text is written and hashed, `read` drops the C0 control characters that an extractor can emit, such as NUL (U+0000) from duplicated glyph runs; `grep` treats a file with NUL as binary and prints no match. Tab, newline and form feed (U+000C, a page end) stay. Texts written by `papers` before 0.12.2 keep their bytes and recorded sha256, because quote checks match against them; search those with `grep -a`, or extract them again with `--force --record`, which records the new sha256.
 
@@ -224,7 +224,7 @@ Unless `--no-browser` is given, a candidate retries in headless Chromium only wh
 
 Docling runs as an external program, like `pdftotext`. `[papers] docling` is the command that runs Python with Docling importable; `papers` appends `-c <script> <pdf> <out>`. The default runs Docling 2.150.0 through `uv`, which installs it on first use; Docling then downloads its layout and table models (about 0.5 GB). Without a working command, `read` stops with an error that names Docling before it downloads anything. A conversion that takes longer than 30 minutes is stopped. Docling is MIT-licensed; its models are Apache-2.0 and CDLA-Permissive-2.0.
 
-Write order: Docling writes to `<name>.docling.md.tmp`. `read` then records the text in the registry (with `--record`), writes the manifest, and only then renames the text into place. When a step fails, the steps before it are undone: the temporary file is removed, the old manifest is put back, and the entry gets back the Docling text it had. Structure sidecars are written the same way, through a temporary file and a rename.
+Write order: Docling writes to a per-process unique sibling temporary file (`<name>.docling.md.<pid>.<seq>.tmp`). `read` then records the text in the registry (with `--record`), writes the manifest, and only then renames the text into place. When a step fails, the steps before it are undone: the temporary file is removed, the old manifest is put back, and the entry gets back the Docling text it had. Structure sidecars are written the same way, through a unique sibling temporary file and a rename.
 
 ## `registry record-pdfs`
 

@@ -240,7 +240,13 @@ fn a_card_keeps_checked_items_and_counts_the_dropped() {
     let items = card["items"].as_array().unwrap();
     assert_eq!(items.len(), 9);
     assert_eq!(items[0]["lines"], serde_json::json!([4, 5]));
-    assert!(p.read("sources/cards/4.json.tmp").is_none());
+    assert!(
+        !std::fs::read_dir(p.dir.join("sources/cards"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp")),
+        "no staged temporary files left in sources/cards"
+    );
     let replies: Vec<_> = std::fs::read_dir(p.dir.join(".research/papers/card-replies"))
         .unwrap()
         .collect();
@@ -281,7 +287,17 @@ fn a_card_that_keeps_under_eighty_percent_is_not_stored() {
         "{text}"
     );
     assert!(p.read("sources/cards/4.json").is_none());
-    assert!(p.read("sources/cards/4.json.tmp").is_none());
+    assert!(
+        p.dir
+            .join("sources/cards")
+            .read_dir()
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .all(|entry| !entry.file_name().to_string_lossy().ends_with(".tmp")),
+        "no staged temporary files left in sources/cards"
+    );
     // The raw reply is kept all the same.
     assert_eq!(
         std::fs::read_dir(p.dir.join(".research/papers/card-replies"))
