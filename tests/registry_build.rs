@@ -657,3 +657,144 @@ Inspection depth: method.
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn registry_check_flags_conflicting_text_sha256_order_independently() {
+    let dir = project("text-sha256-conflict", "catalogue = \"refs.md\"\n");
+    std::fs::write(
+        dir.join("refs.md"),
+        "\
+## Reference 1
+
+[1] Ann Lee. **First Paper**. Venue A, 2025. https://example.org/1
+
+Inspection depth: abstract.
+
+## Reference 2
+
+[2] Bo Chen. **Second Paper**. Venue B, 2025. https://example.org/2
+
+Inspection depth: abstract.
+",
+    )
+    .unwrap();
+    let build = papers(&dir, &["registry", "build"]);
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let raw = std::fs::read_to_string(dir.join("refs.jsonl")).unwrap();
+    let mut records: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2);
+
+    let write_records = |recs: &[serde_json::Value]| {
+        let content: String = recs
+            .iter()
+            .map(|r| format!("{}\n", serde_json::to_string(r).unwrap()))
+            .collect();
+        std::fs::write(dir.join("refs.jsonl"), content).unwrap();
+    };
+
+    // 1. Conflicting hashes on equivalent normalized paths produce one error finding.
+    records[0]["texts"] = serde_json::json!([
+        {"path": "./a//b.txt", "sha256": "BBBB", "origin": null}
+    ]);
+    records[1]["texts"] = serde_json::json!([
+        {"path": "a/b.txt", "sha256": "aaaa", "origin": null}
+    ]);
+    write_records(&records);
+
+    let check_ab = papers(&dir, &["registry", "check", "--format", "jsonl"]);
+    assert_eq!(
+        check_ab.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&check_ab.stderr)
+    );
+    let mut findings_ab: Vec<serde_json::Value> = String::from_utf8_lossy(&check_ab.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(findings_ab.len(), 1, "{findings_ab:#?}");
+    assert_eq!(findings_ab[0]["rule"], "text-sha256-conflict");
+    assert_eq!(findings_ab[0]["severity"], "error");
+    assert_eq!(findings_ab[0]["subject"], "a/b.txt");
+    assert_eq!(
+        findings_ab[0]["data"],
+        serde_json::json!({
+            "path": "a/b.txt",
+            "keys": ["1", "2"],
+            "hashes": ["aaaa", "bbbb"],
+        })
+    );
+    assert_eq!(findings_ab[0]["evidence"].as_array().unwrap().len(), 2);
+
+    // 2. Reversing entry order (in a registry-only check) yields the exact same finding.
+    let dir_rev = project("text-sha256-conflict-rev", "");
+    std::fs::remove_dir_all(dir_rev.join("notes")).unwrap();
+    let rev_content = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&records[1]).unwrap(),
+        serde_json::to_string(&records[0]).unwrap(),
+    );
+    std::fs::write(dir_rev.join("refs.jsonl"), rev_content).unwrap();
+    let check_rev = papers(&dir_rev, &["registry", "check", "--format", "jsonl"]);
+    assert_eq!(check_rev.status.code(), Some(1));
+    let mut findings_rev: Vec<serde_json::Value> = String::from_utf8_lossy(&check_rev.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(findings_rev.len(), 1, "{findings_rev:#?}");
+    let dir_fwd = project("text-sha256-conflict-fwd", "");
+    std::fs::remove_dir_all(dir_fwd.join("notes")).unwrap();
+    let fwd_content = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&records[0]).unwrap(),
+        serde_json::to_string(&records[1]).unwrap(),
+    );
+    std::fs::write(dir_fwd.join("refs.jsonl"), fwd_content).unwrap();
+    let check_fwd = papers(&dir_fwd, &["registry", "check", "--format", "jsonl"]);
+    assert_eq!(check_fwd.status.code(), Some(1));
+    let mut findings_fwd: Vec<serde_json::Value> = String::from_utf8_lossy(&check_fwd.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(findings_fwd.len(), 1, "{findings_fwd:#?}");
+    findings_ab[0].as_object_mut().unwrap().remove("at");
+    findings_rev[0].as_object_mut().unwrap().remove("at");
+    findings_fwd[0].as_object_mut().unwrap().remove("at");
+    assert_eq!(findings_fwd[0], findings_rev[0]);
+
+    // 3. Case-insensitive equal hex hashes and identical shared hashes produce no finding.
+    records[0]["texts"] = serde_json::json!([
+        {"path": "./a//b.txt", "sha256": "DEADBEEF", "origin": null},
+        {"path": "shared.txt", "sha256": "0123abcd", "origin": null}
+    ]);
+    records[1]["texts"] = serde_json::json!([
+        {"path": "a/b.txt", "sha256": "deadbeef", "origin": null},
+        {"path": "shared.txt", "sha256": "0123abcd", "origin": null}
+    ]);
+    write_records(&records);
+
+    let check_ok = papers(&dir, &["registry", "check", "--format", "jsonl"]);
+    assert!(
+        check_ok.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check_ok.stdout),
+        String::from_utf8_lossy(&check_ok.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&check_ok.stdout).trim().is_empty(),
+        "{}",
+        String::from_utf8_lossy(&check_ok.stdout)
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_dir_all(&dir_rev).unwrap();
+    std::fs::remove_dir_all(&dir_fwd).unwrap();
+}

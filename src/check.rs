@@ -13,15 +13,18 @@
 //! | `malformed-date` | error (warn for reported dates) | an access, reported, `checked` or `verified.at` date that is not a calendar date |
 //! | `invalid-value` | error | `type`, `depth` or `verified.status` outside the `rf.reference/1` vocabulary, or `ids.openalex` that is no work id |
 //! | `key-mismatch` | error | the heading number and the `[N]` entry number differ |
+//! | `text-sha256-conflict` | error | two or more `texts[]` records share a normalized relative path with distinct non-empty `sha256` hashes |
 //! | `worktree-duplicate-doi`, `worktree-duplicate-arxiv` | warn | another git worktree already registered the same DOI or arXiv id under a different key |
 //! | `worktree-key-conflict` | warn | another git worktree uses the same key for a different title |
 //! | plus the parser's `entry-unnumbered`, `entry-missing`, `duplicate-key`, `duplicate-annotation-conflict`, `ambiguous-id`, `authors-unparsed`, `frontmatter-invalid`, `depth-invalid`, `depth-unparsed`, `depth-missing` |
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use serde_json::json;
 
 use crate::catalogue::Issue;
+use crate::config;
 use crate::finding::{Finding, Severity};
 use crate::id::ArxivId;
 use crate::refs::{Doi, Ref};
@@ -250,6 +253,105 @@ pub fn check_with_lines(records: &[Reference], lines: &BTreeMap<String, usize>) 
         if let Some(f) = year_id_mismatch(r) {
             out.push(with_source(f, r, lines));
         }
+    }
+    out.extend(text_sha256_conflicts(records, lines));
+    out
+}
+
+/// Normalizes a relative text path (`./a//b.txt` → `a/b.txt`) for grouping.
+fn norm_text_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    config::normalize(Path::new(trimmed))
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Reports an order-independent error finding whenever two or more `texts[]`
+/// records (across entries or within a single entry) share a normalized
+/// relative path with distinct non-empty `sha256` values (compared ASCII
+/// case-insensitively).
+fn text_sha256_conflicts(records: &[Reference], lines: &BTreeMap<String, usize>) -> Vec<Finding> {
+    #[derive(Default)]
+    struct Group<'a> {
+        hashes: BTreeSet<String>,
+        members: Vec<&'a Reference>,
+    }
+
+    let mut by_path: BTreeMap<String, Group<'_>> = BTreeMap::new();
+    for r in records {
+        let mut seen_paths = BTreeSet::new();
+        for t in &r.texts {
+            let sha = t.sha256.trim();
+            if sha.is_empty() {
+                continue;
+            }
+            let norm = norm_text_path(&t.path);
+            if norm.is_empty() {
+                continue;
+            }
+            let group = by_path.entry(norm.clone()).or_default();
+            group.hashes.insert(sha.to_ascii_lowercase());
+            if seen_paths.insert(norm) {
+                group.members.push(r);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (path, mut group) in by_path {
+        if group.hashes.len() < 2 {
+            continue;
+        }
+        group.members.sort_by(|a, b| {
+            key_order(&a.key, &b.key)
+                .then_with(|| {
+                    a.source
+                        .as_ref()
+                        .map(|s| s.path.as_str())
+                        .cmp(&b.source.as_ref().map(|s| s.path.as_str()))
+                })
+                .then_with(|| source_line(a, lines).cmp(&source_line(b, lines)))
+        });
+        let mut keys: Vec<&str> = group.members.iter().map(|r| r.key.as_str()).collect();
+        keys.dedup();
+        let hashes: Vec<&str> = group.hashes.iter().map(String::as_str).collect();
+        let message = if keys.len() == 1 {
+            format!(
+                "key {} records conflicting sha256 values for {path}: {}",
+                keys[0],
+                hashes.join(", ")
+            )
+        } else {
+            format!(
+                "keys {} record conflicting sha256 values for {path}: {}",
+                keys.join(", "),
+                hashes.join(", ")
+            )
+        };
+        let mut f = Finding::new(
+            "text-sha256-conflict",
+            Severity::Error,
+            path.clone(),
+            message,
+        )
+        .data(json!({
+            "path": path,
+            "keys": keys,
+            "hashes": hashes,
+        }));
+        for r in &group.members {
+            if let Some(s) = &r.source {
+                let loc = match source_line(r, lines) {
+                    Some(line) => format!("line {line} (key {})", r.key),
+                    None => format!("key {}", r.key),
+                };
+                f = f.evidence(&s.path, loc);
+            }
+        }
+        out.push(f);
     }
     out
 }
@@ -1142,5 +1244,108 @@ mod tests {
             ],
             "{found:#?}"
         );
+    }
+
+    fn text(path: &str, sha256: &str) -> crate::registry::Text {
+        crate::registry::Text {
+            path: path.into(),
+            sha256: sha256.into(),
+            origin: None,
+            retrieved: None,
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    #[test]
+    fn text_sha256_conflict_is_order_independent_and_normalizes_paths() {
+        let mut a = rec("2");
+        a.ids.url = Some("https://example.org/2".into());
+        a.texts.push(text("./a//b.txt", "BBBB"));
+        let mut b = rec("10");
+        b.ids.url = Some("https://example.org/10".into());
+        b.texts.push(text("a/sub/../b.txt", "aaaa"));
+        let mut c = rec("1");
+        c.ids.url = Some("https://example.org/1".into());
+        c.texts.push(text("a/b.txt", "bbbb"));
+
+        let fwd: Vec<Finding> = check(&[a.clone(), b.clone(), c.clone()])
+            .into_iter()
+            .filter(|f| f.rule == "text-sha256-conflict")
+            .collect();
+        let rev: Vec<Finding> = check(&[b, c, a])
+            .into_iter()
+            .filter(|f| f.rule == "text-sha256-conflict")
+            .collect();
+
+        assert_eq!(fwd.len(), 1, "{fwd:#?}");
+        assert_eq!(rev.len(), 1, "{rev:#?}");
+        let f_fwd = &fwd[0];
+        let f_rev = &rev[0];
+        assert_eq!(f_fwd.severity, Severity::Error);
+        assert_eq!(f_fwd.subject, "a/b.txt");
+        assert_eq!(f_fwd.message, f_rev.message);
+        assert_eq!(f_fwd.evidence, f_rev.evidence);
+        assert_eq!(f_fwd.data, f_rev.data);
+        assert_eq!(
+            f_fwd.data,
+            Some(json!({
+                "path": "a/b.txt",
+                "keys": ["1", "2", "10"],
+                "hashes": ["aaaa", "bbbb"],
+            }))
+        );
+        assert_eq!(f_fwd.evidence.len(), 3);
+        assert_eq!(f_fwd.evidence[0].locator, "line 10 (key 1)");
+        assert_eq!(f_fwd.evidence[1].locator, "line 20 (key 2)");
+        assert_eq!(f_fwd.evidence[2].locator, "line 100 (key 10)");
+    }
+
+    #[test]
+    fn text_sha256_conflict_ignores_matching_case_insensitive_and_empty_hashes() {
+        let mut a = rec("1");
+        a.ids.url = Some("https://example.org/1".into());
+        a.texts.push(text("sources/text/shared.txt", "AABBCC"));
+        a.texts.push(text("sources/text/same.txt", "deadbeef"));
+        let mut b = rec("2");
+        b.ids.url = Some("https://example.org/2".into());
+        b.texts.push(text("./sources/text//shared.txt", "aabbcc"));
+        b.texts.push(text("sources/text/same.txt", "deadbeef"));
+        let mut c = rec("3");
+        c.ids.url = Some("https://example.org/3".into());
+        c.texts.push(text("sources/text/shared.txt", ""));
+        c.texts.push(text("sources/text/same.txt", "   "));
+
+        let conflicts: Vec<Finding> = check(&[a, b, c])
+            .into_iter()
+            .filter(|f| f.rule == "text-sha256-conflict")
+            .collect();
+        assert!(conflicts.is_empty(), "{conflicts:#?}");
+    }
+
+    #[test]
+    fn text_sha256_conflict_detects_within_single_record() {
+        let mut a = rec("7");
+        a.ids.url = Some("https://example.org/7".into());
+        a.texts.push(text("sources/text/7.txt", "1111"));
+        a.texts.push(text("./sources/text//7.txt", "2222"));
+
+        let conflicts: Vec<Finding> = check(&[a])
+            .into_iter()
+            .filter(|f| f.rule == "text-sha256-conflict")
+            .collect();
+        assert_eq!(conflicts.len(), 1, "{conflicts:#?}");
+        let f = &conflicts[0];
+        assert_eq!(f.severity, Severity::Error);
+        assert_eq!(f.subject, "sources/text/7.txt");
+        assert_eq!(
+            f.data,
+            Some(json!({
+                "path": "sources/text/7.txt",
+                "keys": ["7"],
+                "hashes": ["1111", "2222"],
+            }))
+        );
+        assert_eq!(f.evidence.len(), 1);
+        assert_eq!(f.evidence[0].locator, "line 70 (key 7)");
     }
 }
