@@ -912,6 +912,11 @@ pub fn run_with_input(
     timeout: Duration,
     max_output: u64,
 ) -> Result<Vec<u8>, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = command
         .stdin(match input {
             Some(_) => Stdio::piped(),
@@ -924,6 +929,8 @@ pub fn run_with_input(
             ErrorKind::NotFound => format!("{program} is not on PATH"),
             _ => format!("{program} could not start: {e}"),
         })?;
+    #[cfg(unix)]
+    let pgid = child.id();
     // Read on other threads so a full pipe cannot block the child. The output
     // reader stops at its limit and closes its pipe, which ends a runaway
     // child. Standard error is read to its end, so a chatty program, such as
@@ -957,9 +964,13 @@ pub fn run_with_input(
         let wait = drain_deadline.saturating_duration_since(Instant::now());
         match reader.recv_timeout(wait) {
             Ok(res) => res.map_err(|e| format!("{program} {stream}: {e}")),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
-                "{program} exited ({status}), but a child process held its {stream} pipe open past 2s"
-            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                #[cfg(unix)]
+                let _ = kill_process_group(pgid);
+                Err(format!(
+                    "{program} exited ({status}), but a child process held its {stream} pipe open past 2s"
+                ))
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 Err(format!("{program} {stream} reader disconnected"))
             }
@@ -970,6 +981,8 @@ pub fn run_with_input(
         match writer.recv_timeout(wait) {
             Ok(()) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                #[cfg(unix)]
+                let _ = kill_process_group(pgid);
                 return Err(format!(
                     "{program} exited ({status}), but a child process held its stdin pipe open past 2s"
                 ));
@@ -1055,9 +1068,45 @@ fn read_tail(
     rx
 }
 
-/// Kills and reaps `child`; says how that went, as the end of a message.
+/// Sends `SIGKILL` to the Unix process group `pgid` (ignoring `0`, which would
+/// signal our own process group).
+#[cfg(unix)]
+fn kill_process_group(pgid: u32) -> std::io::Result<()> {
+    if pgid == 0 {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "refusing to signal process group 0",
+        ));
+    }
+    let status = Command::new("/bin/kill")
+        .args(["-KILL", "--", &format!("-{pgid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "/bin/kill -KILL -- -{pgid} exited with {status}"
+        )))
+    }
+}
+
+/// Kills and reaps `child` (and its Unix process group); says how that went,
+/// as the end of a message.
 fn stop(child: &mut Child) -> String {
-    match child.kill().and_then(|()| child.wait()) {
+    #[cfg(unix)]
+    let kill_res = match kill_process_group(child.id()) {
+        Ok(()) => {
+            let _ = child.kill();
+            Ok(())
+        }
+        Err(_) => child.kill(),
+    };
+    #[cfg(not(unix))]
+    let kill_res = child.kill();
+    match kill_res.and_then(|()| child.wait()) {
         Ok(_) => " and was stopped".to_owned(),
         Err(e) => format!("; stopping it failed: {e}"),
     }
@@ -2168,5 +2217,206 @@ pub(crate) mod tests {
         );
         assert!(err.contains("stdin"), "{err}");
         assert!(err.contains("pipe"), "{err}");
+    }
+
+    #[cfg(unix)]
+    struct PidFile {
+        path: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl PidFile {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("papers-test-{label}-{}.pid", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path.with_extension("pid.tmp"));
+            Self { path }
+        }
+
+        fn read_pid(&self) -> u32 {
+            let raw = std::fs::read_to_string(&self.path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", self.path.display()));
+            let pid: u32 = raw
+                .trim()
+                .parse()
+                .unwrap_or_else(|e| panic!("invalid pid {raw:?}: {e}"));
+            assert!(pid > 0 && pid != std::process::id(), "unexpected pid {pid}");
+            pid
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for PidFile {
+        fn drop(&mut self) {
+            if let Ok(raw) = std::fs::read_to_string(&self.path)
+                && let Ok(pid) = raw.trim().parse::<u32>()
+                && pid > 0
+                && pid != std::process::id()
+            {
+                let _ = Command::new("/bin/kill")
+                    .args(["-KILL", "--", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(self.path.with_extension("pid.tmp"));
+        }
+    }
+
+    #[cfg(unix)]
+    fn pid_is_alive(pid: u32) -> bool {
+        Command::new("/bin/kill")
+            .args(["-0", "--", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[cfg(unix)]
+    fn wait_until_pid_exits(pid: u32, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            if !pid_is_alive(pid) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_input_kills_grandchild_on_execution_timeout() {
+        let pidfile = PidFile::new("exec-timeout");
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            r#"sleep 30 & echo $! > "$1.tmp" && mv "$1.tmp" "$1"; wait"#,
+            "_",
+        ])
+        .arg(&pidfile.path);
+        let err = run_with_input(
+            "stub-timeout",
+            cmd,
+            None,
+            Duration::from_millis(500),
+            1024 * 1024,
+        )
+        .unwrap_err();
+        assert!(
+            err.ends_with("timed out after 500ms and was stopped"),
+            "{err}"
+        );
+        let grandchild = pidfile.read_pid();
+        assert!(
+            wait_until_pid_exits(grandchild, Duration::from_secs(2)),
+            "grandchild {grandchild} survived execution timeout"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_input_kills_grandchild_on_stdout_drain_timeout() {
+        let pidfile = PidFile::new("stdout-drain");
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            r#"sleep 30 & echo $! > "$1.tmp" && mv "$1.tmp" "$1"; echo partial"#,
+            "_",
+        ])
+        .arg(&pidfile.path);
+        let start = Instant::now();
+        let err = run_with_input(
+            "stub-stdout",
+            cmd,
+            None,
+            Duration::from_secs(10),
+            1024 * 1024,
+        )
+        .unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(6),
+            "expected bounded stdout drain, took {:?}",
+            start.elapsed()
+        );
+        assert!(err.contains("stdout") && err.contains("pipe"), "{err}");
+        let grandchild = pidfile.read_pid();
+        assert!(
+            wait_until_pid_exits(grandchild, Duration::from_secs(2)),
+            "grandchild {grandchild} survived stdout drain timeout"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_input_kills_grandchild_on_stderr_drain_timeout() {
+        let pidfile = PidFile::new("stderr-drain");
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            r#"sleep 30 >/dev/null & echo $! > "$1.tmp" && mv "$1.tmp" "$1""#,
+            "_",
+        ])
+        .arg(&pidfile.path);
+        let start = Instant::now();
+        let err = run_with_input(
+            "stub-stderr",
+            cmd,
+            None,
+            Duration::from_secs(10),
+            1024 * 1024,
+        )
+        .unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(6),
+            "expected bounded stderr drain, took {:?}",
+            start.elapsed()
+        );
+        assert!(err.contains("stderr") && err.contains("pipe"), "{err}");
+        let grandchild = pidfile.read_pid();
+        assert!(
+            wait_until_pid_exits(grandchild, Duration::from_secs(2)),
+            "grandchild {grandchild} survived stderr drain timeout"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_input_kills_grandchild_on_stdin_drain_timeout() {
+        let pidfile = PidFile::new("stdin-drain");
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            r#"exec 3<&0; sleep 30 <&3 3<&- >/dev/null 2>&1 & echo $! > "$1.tmp" && mv "$1.tmp" "$1""#,
+            "_",
+        ])
+        .arg(&pidfile.path);
+        let start = Instant::now();
+        let err = run_with_input(
+            "stub-stdin",
+            cmd,
+            Some(vec![b'x'; 2 * 1024 * 1024]),
+            Duration::from_secs(10),
+            1024 * 1024,
+        )
+        .unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(6),
+            "expected bounded stdin drain, took {:?}",
+            start.elapsed()
+        );
+        assert!(err.contains("stdin") && err.contains("pipe"), "{err}");
+        let grandchild = pidfile.read_pid();
+        assert!(
+            wait_until_pid_exits(grandchild, Duration::from_secs(2)),
+            "grandchild {grandchild} survived stdin drain timeout"
+        );
     }
 }
