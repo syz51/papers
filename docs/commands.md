@@ -106,6 +106,7 @@ Every write (`registry build`, `registry remove`, `registry attach`, `registry r
 | `malformed-date` | error (warn for reported dates) | An access date, a reported date, `checked` or `verified.at` is not a calendar date. |
 | `invalid-value` | error | `type` or `depth` is outside the `rf.reference/1` vocabulary, `verified.status` is not `match`, `mismatch`, `not-found` or `manual`, or `ids.openalex` is not an OpenAlex work id. |
 | `key-mismatch` | error | The heading number and the `[N]` entry number differ, or a note's id and its file name differ. |
+| `text-sha256-conflict` | error | Two or more `texts[]` records share a normalized relative path (such as `./a//b.txt` and `a/b.txt`) with distinct non-empty `sha256` hashes (compared ASCII case-insensitively). |
 | `key-missing-from-source` | warn | A registry key is no longer in the source. |
 | `registry-stale` | warn | The registry differs from a fresh parse of the source. |
 | `derivative-stale` | warn | A file made from a text or PDF records an input sha256 that the input no longer has: a structure sidecar whose text changed, a Docling text whose `<name>.pdf` changed, or a paper card whose text changed. The message names the command that makes it again. Inputs that are not in the checkout, such as git-ignored texts in a worktree, are skipped. |
