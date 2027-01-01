@@ -5,7 +5,9 @@
 //! after its record is written, so a reader never finds one without it.
 
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::Config;
 use crate::finding::{Finding, Severity};
@@ -15,39 +17,136 @@ use crate::{docling, http, structure};
 /// The rule `registry check` reports a stale derivative under.
 pub const STALE: &str = "derivative-stale";
 
-/// Where a derivative waits until its record is written: `<file>.tmp`.
-pub fn pending(path: &Path) -> PathBuf {
+/// Per-process monotonic counter ensuring sibling staging files never collide
+/// within the same process (even across concurrent threads or overlapping calls).
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+/// Maximum attempts to find an unused sibling temporary filename if a stale
+/// file from a prior process with a reused PID already occupies that name.
+const MAX_TEMP_ATTEMPTS: usize = 1024;
+
+/// A derivative staged at a per-process unique sibling temporary path
+/// (`<file>.<pid>.<seq>.tmp`) awaiting [`commit`](Self::commit) or
+/// [`discard`](Self::discard). Dropping an uncommitted handle removes the
+/// temporary file.
+#[derive(Debug)]
+pub struct StagedFile {
+    target: PathBuf,
+    temp: PathBuf,
+    active: bool,
+}
+
+impl StagedFile {
+    /// Final destination path this staged file will be renamed to on commit.
+    pub fn target(&self) -> &Path {
+        &self.target
+    }
+
+    /// Unique sibling temporary path where staged bytes live until commit.
+    pub fn temp_path(&self) -> &Path {
+        &self.temp
+    }
+
+    /// Moves the staged temporary file to its target path; the temporary file
+    /// is removed when the rename fails.
+    pub fn commit(mut self) -> Result<(), String> {
+        self.active = false;
+        std::fs::rename(&self.temp, &self.target).map_err(|e| {
+            let _ = std::fs::remove_file(&self.temp);
+            format!("{}: {e}", self.target.display())
+        })
+    }
+
+    /// Removes the staged temporary file without committing it.
+    pub fn discard(mut self) {
+        self.active = false;
+        let _ = std::fs::remove_file(&self.temp);
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.temp);
+        }
+    }
+}
+
+fn temp_path_with_seq(path: &Path, seq: u64) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".tmp");
+    name.push(format!(".{}.{seq}.tmp", std::process::id()));
     path.with_file_name(name)
 }
 
-/// Writes `bytes` to [`pending`]`(path)`.
-pub fn stage(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
-    let tmp = pending(path);
-    std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    Ok(tmp)
+fn next_temp_path(path: &Path) -> PathBuf {
+    temp_path_with_seq(path, NEXT_TEMP.fetch_add(1, Ordering::Relaxed))
 }
 
-/// Moves a staged file to `path`; the staged file is removed when that fails.
-pub fn commit(path: &Path) -> Result<(), String> {
-    let tmp = pending(path);
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("{}: {e}", path.display())
-    })
+/// Allocates a per-process unique sibling temporary path
+/// (`<file>.<pid>.<seq>.tmp`) for an external writer (such as Docling) without
+/// creating the file yet.
+pub fn reserve(path: &Path) -> StagedFile {
+    let mut temp = next_temp_path(path);
+    for _ in 1..MAX_TEMP_ATTEMPTS {
+        if !temp.exists() {
+            break;
+        }
+        temp = next_temp_path(path);
+    }
+    StagedFile {
+        target: path.to_path_buf(),
+        temp,
+        active: true,
+    }
 }
 
-/// Removes a staged file that will not be committed.
-pub fn discard(path: &Path) {
-    let _ = std::fs::remove_file(pending(path));
+/// Writes `bytes` to a per-process unique sibling temporary file
+/// (`<file>.<pid>.<seq>.tmp`) for `path`, cleaning up the temporary file if
+/// writing fails.
+pub fn stage(path: &Path, bytes: &[u8]) -> Result<StagedFile, String> {
+    stage_with_seq(path, bytes, || NEXT_TEMP.fetch_add(1, Ordering::Relaxed))
+}
+
+fn stage_with_seq(
+    path: &Path,
+    bytes: &[u8],
+    mut next_seq: impl FnMut() -> u64,
+) -> Result<StagedFile, String> {
+    for _ in 0..MAX_TEMP_ATTEMPTS {
+        let temp = temp_path_with_seq(path, next_seq());
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(mut file) => {
+                let staged = StagedFile {
+                    target: path.to_path_buf(),
+                    temp,
+                    active: true,
+                };
+                if let Err(e) = file.write_all(bytes) {
+                    let msg = format!("{}: {e}", staged.temp.display());
+                    drop(file);
+                    staged.discard();
+                    return Err(msg);
+                }
+                return Ok(staged);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", temp.display())),
+        }
+    }
+    Err(format!(
+        "{}: could not allocate a unique temporary file after {MAX_TEMP_ATTEMPTS} attempts",
+        path.display()
+    ))
 }
 
 /// A derivative that holds its own record (a structure sidecar or a card):
-/// written whole to a temporary file, then renamed.
+/// written whole to a per-process unique sibling temporary file, then renamed.
 pub fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    stage(path, bytes)?;
-    commit(path)
+    stage(path, bytes)?.commit()
 }
 
 fn sha256_of(path: &Path) -> Option<String> {
@@ -172,7 +271,21 @@ pub fn check(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::thread;
+
     use super::*;
+
+    fn tmp_files(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.ends_with(".tmp").then_some(name)
+            })
+            .collect()
+    }
 
     #[test]
     fn a_failed_commit_leaves_neither_file() {
@@ -182,12 +295,174 @@ mod tests {
         // Written and renamed: no temporary file is left.
         write(&dir.join("a.json"), b"{}\n").unwrap();
         assert_eq!(std::fs::read(dir.join("a.json")).unwrap(), b"{}\n");
-        assert!(!pending(&dir.join("a.json")).exists());
+        assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
         // The target is a non-empty directory, so the rename fails.
         std::fs::write(dir.join("taken/x"), b"").unwrap();
         let e = write(&dir.join("taken"), b"{}\n").unwrap_err();
         assert!(e.contains("taken"), "{e}");
-        assert!(!pending(&dir.join("taken")).exists());
+        assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn overlapping_stage_calls_use_distinct_temp_files_without_clobbering() {
+        let dir =
+            std::env::temp_dir().join(format!("papers-derivative-overlap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("paper.txt");
+
+        let first = stage(&target, b"first payload").unwrap();
+        let second = stage(&target, b"second payload").unwrap();
+
+        assert_ne!(first.temp_path(), second.temp_path());
+        assert_eq!(first.target(), target.as_path());
+        assert_eq!(second.target(), target.as_path());
+        let prefix = format!("paper.txt.{}.", std::process::id());
+        for staged in [&first, &second] {
+            assert_eq!(staged.temp_path().parent(), Some(dir.as_path()));
+            let name = staged.temp_path().file_name().unwrap().to_string_lossy();
+            assert!(
+                name.starts_with(&prefix) && name.ends_with(".tmp"),
+                "unexpected staging name: {name}"
+            );
+        }
+        assert_eq!(std::fs::read(first.temp_path()).unwrap(), b"first payload");
+        assert_eq!(
+            std::fs::read(second.temp_path()).unwrap(),
+            b"second payload"
+        );
+
+        let first_tmp = first.temp_path().to_path_buf();
+        first.discard();
+        assert!(!first_tmp.exists());
+        assert_eq!(
+            std::fs::read(second.temp_path()).unwrap(),
+            b"second payload"
+        );
+
+        let second_tmp = second.temp_path().to_path_buf();
+        second.commit().unwrap();
+        assert!(!second_tmp.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"second payload");
+        assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_stage_and_write_calls_do_not_clobber_each_other() {
+        let dir = std::env::temp_dir().join(format!(
+            "papers-derivative-concurrent-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("shared.json");
+
+        let handles: Vec<_> = (0..8usize)
+            .map(|tid| {
+                let target = target.clone();
+                thread::spawn(move || {
+                    let mut seen_temps = Vec::new();
+                    for iter in 0..16usize {
+                        let stage_body =
+                            format!("{{\"tid\":{tid},\"iter\":{iter},\"op\":\"stage\"}}\n");
+                        let staged = stage(&target, stage_body.as_bytes()).unwrap();
+                        seen_temps.push(staged.temp_path().to_path_buf());
+                        // Re-read our staged file before commit/discard to prove
+                        // no concurrent writer truncated or overwrote it.
+                        assert_eq!(
+                            std::fs::read(staged.temp_path()).unwrap(),
+                            stage_body.as_bytes()
+                        );
+                        if iter % 2 == 0 {
+                            staged.commit().unwrap();
+                        } else {
+                            staged.discard();
+                        }
+
+                        let write_body =
+                            format!("{{\"tid\":{tid},\"iter\":{iter},\"op\":\"write\"}}\n");
+                        write(&target, write_body.as_bytes()).unwrap();
+                    }
+                    seen_temps
+                })
+            })
+            .collect();
+
+        let mut all_temps = BTreeSet::new();
+        let mut total = 0usize;
+        for handle in handles {
+            for temp in handle.join().unwrap() {
+                total += 1;
+                assert!(
+                    all_temps.insert(temp.clone()),
+                    "duplicate staging path generated: {}",
+                    temp.display()
+                );
+            }
+        }
+        assert_eq!(total, 8 * 16);
+
+        let final_bytes = std::fs::read(&target).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&final_bytes).expect("final file must be valid, untorn JSON");
+        assert!(parsed.get("tid").is_some() && parsed.get("iter").is_some());
+        assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn drop_cleans_up_uncommitted_staged_file_and_stage_handles_errors() {
+        let dir =
+            std::env::temp_dir().join(format!("papers-derivative-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("drop.txt");
+
+        let temp_path = {
+            let staged = stage(&target, b"abandoned").unwrap();
+            let path = staged.temp_path().to_path_buf();
+            assert!(path.exists());
+            path
+        };
+        assert!(
+            !temp_path.exists(),
+            "Drop must remove uncommitted temp file"
+        );
+        assert!(!target.exists());
+
+        // Missing parent directory fails cleanly without creating any file.
+        let missing = dir.join("no-such-dir/file.txt");
+        assert!(stage(&missing, b"x").is_err());
+
+        // Even if a pre-existing stale file occupies the next `<pid>.<seq>.tmp`
+        // slot, `stage_with_seq` skips it via `create_new` without clobbering it.
+        let stale = temp_path_with_seq(&target, 0);
+        std::fs::write(&stale, b"stale-do-not-overwrite").unwrap();
+        let mut seq = 0u64;
+        let staged = stage_with_seq(&target, b"fresh", || {
+            let s = seq;
+            seq += 1;
+            s
+        })
+        .unwrap();
+        assert_eq!(staged.temp_path(), temp_path_with_seq(&target, 1).as_path());
+        assert_eq!(std::fs::read(&stale).unwrap(), b"stale-do-not-overwrite");
+        assert_eq!(std::fs::read(staged.temp_path()).unwrap(), b"fresh");
+        staged.commit().unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"fresh");
+        assert_eq!(std::fs::read(&stale).unwrap(), b"stale-do-not-overwrite");
+        std::fs::remove_file(&stale).unwrap();
+
+        // Overlapping `reserve` calls also yield distinct sibling temp paths.
+        let r1 = reserve(&target);
+        let r2 = reserve(&target);
+        assert_ne!(r1.temp_path(), r2.temp_path());
+        r1.discard();
+        r2.discard();
+
+        assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
