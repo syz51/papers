@@ -3,7 +3,6 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::io::Write as _;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -311,23 +310,14 @@ pub fn render(records: &[Reference]) -> String {
     out
 }
 
-/// Writes the registry atomically (temporary file, then rename), sorted by key.
+/// Writes the registry atomically (synced unique temporary file, then rename),
+/// sorted by key.
 pub fn save(path: &Path, records: &mut [Reference]) -> Result<(), String> {
     sort(records);
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    let tmp = path.with_extension(format!("jsonl.tmp-{}", std::process::id()));
-    let write = || -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(render(records).as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, path)
-    };
-    write().map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("{}: {e}", path.display())
-    })
+    crate::derivative::write_synced(path, render(records).as_bytes())
 }
 
 /// One read-modify-write of the registry under an exclusive lock on
@@ -570,5 +560,134 @@ mod tests {
         );
         assert_eq!(merged(Some("W78"), Some("W77")).as_deref(), Some("W78"));
         assert_eq!(merged(None, Some("2345273518")), None);
+    }
+
+    fn tmp_files(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name.ends_with(".tmp") || name.contains(".tmp-")).then_some(name)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn save_uses_unique_synced_staging_and_preserves_sentinels_and_target_on_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "papers-registry-save-atomic-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let nested_dir = dir.join("nested/state");
+        let path = nested_dir.join("references.jsonl");
+
+        // Preserves parent create_dir_all, sorts records by key, and leaves zero .tmp leftovers.
+        let mut initial_records = vec![Reference::new("10".into()), Reference::new("2".into())];
+        save(&path, &mut initial_records).unwrap();
+        let initial_bytes = std::fs::read(&path).unwrap();
+        let loaded = load(&path).unwrap().unwrap();
+        assert_eq!(
+            loaded.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+            ["2", "10"]
+        );
+        assert!(
+            tmp_files(&nested_dir).is_empty(),
+            "{:?}",
+            tmp_files(&nested_dir)
+        );
+
+        // Collision retry + sentinel preservation (both unique and legacy temp names) + atomic overwrite.
+        let seq_sentinel = crate::derivative::temp_path_for_seq(&path, 0);
+        let legacy_sentinel = path.with_extension(format!("jsonl.tmp-{}", std::process::id()));
+        std::fs::write(&seq_sentinel, b"seq-sentinel").unwrap();
+        std::fs::write(&legacy_sentinel, b"legacy-sentinel").unwrap();
+        #[cfg(unix)]
+        let mut original_handle = std::fs::File::open(&path).unwrap();
+
+        let mut updated_records = vec![
+            Reference::new("30".into()),
+            Reference::new("1".into()),
+            Reference::new("2".into()),
+        ];
+        let (res, end_seq) =
+            crate::derivative::with_test_seq_start(0, || save(&path, &mut updated_records));
+        res.unwrap();
+        assert_eq!(
+            end_seq, 2,
+            "seq 0 must collide via create_new and retry at seq 1"
+        );
+        let loaded = load(&path).unwrap().unwrap();
+        assert_eq!(
+            loaded.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+            ["1", "2", "30"]
+        );
+        assert_eq!(std::fs::read(&seq_sentinel).unwrap(), b"seq-sentinel");
+        assert_eq!(std::fs::read(&legacy_sentinel).unwrap(), b"legacy-sentinel");
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+
+            let mut from_old_inode = Vec::new();
+            original_handle.read_to_end(&mut from_old_inode).unwrap();
+            assert_eq!(
+                from_old_inode, initial_bytes,
+                "original inode must stay intact across atomic rename"
+            );
+        }
+        std::fs::remove_file(&seq_sentinel).unwrap();
+        std::fs::remove_file(&legacy_sentinel).unwrap();
+        assert!(
+            tmp_files(&nested_dir).is_empty(),
+            "{:?}",
+            tmp_files(&nested_dir)
+        );
+
+        // Rename error (target is a non-empty directory) preserves existing files and colliding sentinel.
+        let taken = dir.join("taken.jsonl");
+        std::fs::create_dir_all(&taken).unwrap();
+        std::fs::write(taken.join("keep"), b"keep-dir").unwrap();
+        let taken_sentinel = crate::derivative::temp_path_for_seq(&taken, 0);
+        std::fs::write(&taken_sentinel, b"taken-sentinel").unwrap();
+        let (res, end_seq) = crate::derivative::with_test_seq_start(0, || {
+            save(&taken, &mut [Reference::new("1".into())])
+        });
+        let err = res.unwrap_err();
+        assert!(err.contains("taken.jsonl"), "{err}");
+        assert_eq!(end_seq, 2);
+        assert_eq!(std::fs::read(taken.join("keep")).unwrap(), b"keep-dir");
+        assert_eq!(std::fs::read(&taken_sentinel).unwrap(), b"taken-sentinel");
+        std::fs::remove_file(&taken_sentinel).unwrap();
+        assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
+
+        // Staging error in a read-only directory preserves existing references.jsonl with zero .tmp files.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let ro_dir = dir.join("readonly");
+            std::fs::create_dir_all(&ro_dir).unwrap();
+            let ro_path = ro_dir.join("references.jsonl");
+            save(&ro_path, &mut [Reference::new("7".into())]).unwrap();
+            let before = std::fs::read(&ro_path).unwrap();
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_enforced = std::fs::write(ro_dir.join(".probe"), b"").is_err();
+            let outcome = if ro_enforced {
+                Some(save(&ro_path, &mut [Reference::new("8".into())]))
+            } else {
+                let _ = std::fs::remove_file(ro_dir.join(".probe"));
+                None
+            };
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if let Some(res) = outcome {
+                let err = res.unwrap_err();
+                assert!(err.contains("references.jsonl"), "{err}");
+                assert_eq!(std::fs::read(&ro_path).unwrap(), before);
+                assert!(tmp_files(&ro_dir).is_empty(), "{:?}", tmp_files(&ro_dir));
+            }
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
