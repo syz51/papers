@@ -435,26 +435,65 @@ fn attach_updates_the_manifest_of_an_upper_case_txt_file() {
 fn attach_fails_on_a_manifest_it_cannot_read_or_write() {
     use std::os::unix::fs::PermissionsExt;
     let dir = project("manifest-perm");
-    let sidecar = dir.join("texts/a.json");
-    std::fs::write(
-        &sidecar,
-        r#"{"path":"texts/a.txt","sha256":"00","origin":null}"#,
-    )
-    .unwrap();
+    let texts_dir = dir.join("texts");
+    let sidecar = texts_dir.join("a.json");
+    let initial = r#"{"path":"texts/a.txt","sha256":"00","origin":null}"#;
+    std::fs::write(&sidecar, initial).unwrap();
     let before = std::fs::read_to_string(dir.join("refs.jsonl")).unwrap();
-    for mode in [0o000, 0o444] {
-        std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(mode)).unwrap();
-        let out = attach(&dir, &["--text", "texts/a.txt"]);
-        assert_eq!(out.status.code(), Some(2), "mode {mode:o}");
+
+    // Unreadable manifest fails and leaves the registry unchanged.
+    std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = std::fs::read(&sidecar).is_err();
+    let out = if unreadable {
+        Some(attach(&dir, &["--text", "texts/a.txt"]))
+    } else {
+        None
+    };
+    std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o644)).unwrap();
+    if let Some(out) = out {
+        assert_eq!(out.status.code(), Some(2), "unreadable sidecar");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains("a.json"), "{err}");
         assert_eq!(
             std::fs::read_to_string(dir.join("refs.jsonl")).unwrap(),
             before,
-            "mode {mode:o}"
+            "unreadable sidecar"
         );
     }
-    std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    // Unwritable manifest directory prevents atomic staging, preserves the
+    // existing manifest and registry, and leaves no .tmp files.
+    std::fs::set_permissions(&texts_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let ro_enforced = std::fs::write(texts_dir.join(".probe"), b"").is_err();
+    let out = if ro_enforced {
+        Some(attach(&dir, &["--text", "texts/a.txt"]))
+    } else {
+        let _ = std::fs::remove_file(texts_dir.join(".probe"));
+        None
+    };
+    std::fs::set_permissions(&texts_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if let Some(out) = out {
+        assert_eq!(out.status.code(), Some(2), "unwritable texts dir");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("a.json"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&sidecar).unwrap(),
+            initial,
+            "existing sidecar preserved"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("refs.jsonl")).unwrap(),
+            before,
+            "unwritable texts dir"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&texts_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

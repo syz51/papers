@@ -586,14 +586,13 @@ fn write_cache(path: &Path, url: &str, reply: &Reply) {
         body: body.to_owned(),
     };
     let json = serde_json::to_string(&entry).expect("cache entries serialize");
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     let result = path
         .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(&tmp, json))
-        .and_then(|()| std::fs::rename(&tmp, path));
+        .map_or(Ok(()), |parent| {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))
+        })
+        .and_then(|()| crate::derivative::write(path, json.as_bytes()));
     if let Err(e) = result {
-        let _ = std::fs::remove_file(&tmp);
         eprintln!(
             "papers: warning: cannot cache {url} at {}: {e}",
             path.display()
@@ -751,7 +750,7 @@ fn load_cooldown(path: &Path) -> (Cooldown, Option<String>) {
 
 fn write_cooldown(path: &Path, cooldown: &Cooldown) {
     let json = serde_json::to_string(cooldown).expect("cooldowns serialize");
-    if let Err(e) = std::fs::write(path, json) {
+    if let Err(e) = crate::derivative::write(path, json.as_bytes()) {
         eprintln!(
             "papers: warning: cannot record a rate-limit cooldown at {}: {e}",
             path.display()
@@ -1748,5 +1747,197 @@ mod tests {
         assert!(msg.contains(&unreadable.display().to_string()), "{msg}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tmp_files(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name.ends_with(".tmp") || name.contains(".tmp-")).then_some(name)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn write_cache_overwrites_atomically_and_preserves_existing_on_error() {
+        let dir =
+            std::env::temp_dir().join(format!("papers-cache-atomic-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let url = "https://api.example.org/works?q=atomic";
+        let path = cache_path(&dir, url).unwrap();
+        let host_dir = path.parent().unwrap();
+        let make_reply = |status: u16, body: &str| Reply {
+            status,
+            body: body.as_bytes().to_vec(),
+            content_type: "application/json".into(),
+            url: url.into(),
+            rate_limited: false,
+            rate_limit_wait: Duration::ZERO,
+        };
+
+        // Initial write creates parent directory and leaves zero .tmp leftovers.
+        write_cache(&path, url, &make_reply(200, "{\"v\":1}"));
+        assert_eq!(read_cache(&path, url, now_s()).unwrap().text(), "{\"v\":1}");
+        assert!(tmp_files(host_dir).is_empty(), "{:?}", tmp_files(host_dir));
+
+        // Atomic overwrite updates existing cache entry with zero .tmp leftovers.
+        write_cache(&path, url, &make_reply(200, "{\"v\":2}"));
+        assert_eq!(read_cache(&path, url, now_s()).unwrap().text(), "{\"v\":2}");
+        assert!(tmp_files(host_dir).is_empty(), "{:?}", tmp_files(host_dir));
+
+        // Concurrent writers targeting the same cache entry produce valid JSON
+        // with zero .tmp leftovers.
+        std::thread::scope(|s| {
+            for tid in 0..4usize {
+                let path = path.clone();
+                s.spawn(move || {
+                    for iter in 0..4usize {
+                        let body = format!("{{\"tid\":{tid},\"iter\":{iter}}}");
+                        write_cache(&path, url, &make_reply(200, &body));
+                    }
+                });
+            }
+        });
+        let after_concurrent = read_cache(&path, url, now_s()).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&after_concurrent.text()).unwrap();
+        assert!(parsed.get("tid").is_some() && parsed.get("iter").is_some());
+        assert!(tmp_files(host_dir).is_empty(), "{:?}", tmp_files(host_dir));
+
+        // Staging failure in a read-only cache directory preserves the existing
+        // cache file and leaves zero .tmp leftovers.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            write_cache(&path, url, &make_reply(200, "{\"v\":\"keep\"}"));
+            let before = std::fs::read(&path).unwrap();
+            std::fs::set_permissions(host_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_enforced = std::fs::write(host_dir.join(".probe"), b"").is_err();
+            if ro_enforced {
+                write_cache(&path, url, &make_reply(200, "{\"v\":\"overwrite\"}"));
+            } else {
+                let _ = std::fs::remove_file(host_dir.join(".probe"));
+            }
+            std::fs::set_permissions(host_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if ro_enforced {
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+                assert!(tmp_files(host_dir).is_empty(), "{:?}", tmp_files(host_dir));
+            }
+        }
+
+        // Rename failure (target is a non-empty directory) preserves the target
+        // and cleans up the staged temporary file.
+        let occupied = dir.join("occupied/entry.json");
+        std::fs::create_dir_all(&occupied).unwrap();
+        std::fs::write(occupied.join("keep"), b"keep").unwrap();
+        write_cache(&occupied, url, &make_reply(200, "{\"v\":3}"));
+        assert!(occupied.is_dir());
+        assert_eq!(std::fs::read(occupied.join("keep")).unwrap(), b"keep");
+        assert!(
+            tmp_files(occupied.parent().unwrap()).is_empty(),
+            "{:?}",
+            tmp_files(occupied.parent().unwrap())
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_cooldown_overwrites_atomically_and_preserves_existing_on_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "papers-cooldown-atomic-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("api.example.org.cooldown");
+
+        // Initial write and atomic overwrite leave zero .tmp leftovers.
+        let first = Cooldown {
+            until_ms: 1_000,
+            strikes: 1,
+        };
+        write_cooldown(&path, &first);
+        assert_eq!(load_cooldown(&path), (first, None));
+        assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
+
+        let second = Cooldown {
+            until_ms: 2_000,
+            strikes: 2,
+        };
+        write_cooldown(&path, &second);
+        assert_eq!(load_cooldown(&path), (second.clone(), None));
+        assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
+
+        // Concurrent overwrites never leave a torn cooldown file or .tmp files.
+        std::thread::scope(|s| {
+            for tid in 0..4u32 {
+                let path = path.clone();
+                s.spawn(move || {
+                    for iter in 1..=4u32 {
+                        write_cooldown(
+                            &path,
+                            &Cooldown {
+                                until_ms: u128::from(tid) * 10_000 + u128::from(iter),
+                                strikes: iter,
+                            },
+                        );
+                    }
+                });
+            }
+        });
+        let (loaded, warning) = load_cooldown(&path);
+        assert_eq!(warning, None);
+        assert!(loaded.strikes >= 1);
+        assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
+
+        // Staging failure in a read-only cooldown directory preserves the existing
+        // cooldown file and leaves zero .tmp leftovers.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            write_cooldown(&path, &second);
+            let before = std::fs::read(&path).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_enforced = std::fs::write(dir.join(".probe"), b"").is_err();
+            if ro_enforced {
+                write_cooldown(
+                    &path,
+                    &Cooldown {
+                        until_ms: 9_999,
+                        strikes: 9,
+                    },
+                );
+            } else {
+                let _ = std::fs::remove_file(dir.join(".probe"));
+            }
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if ro_enforced {
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+                assert_eq!(load_cooldown(&path), (second, None));
+                assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
+            }
+        }
+
+        // Rename failure (target is a non-empty directory) preserves the target
+        // and cleans up the staged temporary file.
+        let occupied = dir.join("occupied.cooldown");
+        std::fs::create_dir_all(&occupied).unwrap();
+        std::fs::write(occupied.join("keep"), b"keep").unwrap();
+        write_cooldown(
+            &occupied,
+            &Cooldown {
+                until_ms: 3_000,
+                strikes: 3,
+            },
+        );
+        assert!(occupied.is_dir());
+        assert_eq!(std::fs::read(occupied.join("keep")).unwrap(), b"keep");
+        assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

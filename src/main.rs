@@ -787,8 +787,7 @@ fn record_text(
         }
         if let Some((sidecar, _)) = &manifest {
             let line = serde_json::to_string(&text).expect("texts serialize");
-            std::fs::write(sidecar, format!("{line}\n"))
-                .map_err(|e| format!("{}: {e}", sidecar.display()))?;
+            derivative::write(sidecar, format!("{line}\n").as_bytes())?;
         }
         // An entry keeps one Docling text: a new one replaces it, wherever it is.
         // A text read again keeps its place.
@@ -1069,27 +1068,30 @@ fn record_pdfs(
                     "{}\n",
                     serde_json::to_string(&text).expect("texts serialize")
                 );
-                let written = match was {
-                    Some(_) => std::fs::write(&manifest, line),
+                match was {
+                    Some(_) => derivative::write(&manifest, line.as_bytes())?,
                     // `read` writes its manifest outside the registry's lock: one
                     // written since the check above wins.
-                    None => std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&manifest)
-                        .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes())),
-                };
-                match written {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        println!(
-                            "not reproduced: {key} ({}): its manifest changed during the run",
-                            text.path
-                        );
-                        out.not_reproduced.push(key);
-                        continue;
+                    None => {
+                        match std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&manifest)
+                            .and_then(|mut file| {
+                                std::io::Write::write_all(&mut file, line.as_bytes())
+                            }) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                                println!(
+                                    "not reproduced: {key} ({}): its manifest changed during the run",
+                                    text.path
+                                );
+                                out.not_reproduced.push(key);
+                                continue;
+                            }
+                            Err(e) => return Err(at(&manifest, e)),
+                        }
                     }
-                    Err(e) => return Err(at(&manifest, e)),
                 }
             }
             let mut in_registry = false;
@@ -9878,5 +9880,178 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn record_text_updates_sidecar_atomically_and_preserves_existing_on_error() {
+        let tmp_files = |dir: &Path| -> Vec<String> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    name.ends_with(".tmp").then_some(name)
+                })
+                .collect()
+        };
+
+        let (dir, config) = registered_project("record-text-atomic");
+        let texts_dir = dir.join("texts");
+        let text_file = texts_dir.join("87.txt");
+        let sidecar = texts_dir.join("87.json");
+        let sha = http::sha256_hex(b"the recorded text");
+
+        // Initial sidecar present before `record_text` updates it.
+        let initial = registry::Text {
+            path: "texts/87.txt".into(),
+            sha256: sha.clone(),
+            origin: Some("https://example.org/old.pdf".into()),
+            retrieved: None,
+            extra: serde_json::Map::new(),
+        };
+        std::fs::write(
+            &sidecar,
+            format!("{}\n", serde_json::to_string(&initial).unwrap()),
+        )
+        .unwrap();
+
+        // Atomic overwrite updates the sidecar with zero .tmp leftovers.
+        let updated = registry::Text {
+            path: "texts/87.txt".into(),
+            sha256: sha.clone(),
+            origin: Some("https://example.org/new.pdf".into()),
+            retrieved: Some("2026-11-07T10:00:00Z".into()),
+            extra: serde_json::Map::new(),
+        };
+        let (recorded, manifest) =
+            record_text(&config, "87", updated.clone(), Some(&text_file), || {
+                "missing".into()
+            })
+            .unwrap();
+        assert_eq!(recorded, updated);
+        assert_eq!(manifest.as_deref(), Some(sidecar.as_path()));
+        let on_disk: registry::Text =
+            serde_json::from_str(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
+        assert_eq!(on_disk, updated);
+        assert!(
+            tmp_files(&texts_dir).is_empty(),
+            "{:?}",
+            tmp_files(&texts_dir)
+        );
+
+        // Staging failure in a read-only directory preserves the existing
+        // sidecar and registry, and leaves zero .tmp leftovers.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let before_sidecar = std::fs::read_to_string(&sidecar).unwrap();
+            let before_registry = std::fs::read_to_string(&config.registry).unwrap();
+            let next = registry::Text {
+                path: "texts/87.txt".into(),
+                sha256: sha,
+                origin: Some("https://example.org/failed.pdf".into()),
+                retrieved: Some("2026-11-08T10:00:00Z".into()),
+                extra: serde_json::Map::new(),
+            };
+            std::fs::set_permissions(&texts_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_enforced = std::fs::write(texts_dir.join(".probe"), b"").is_err();
+            let outcome = if ro_enforced {
+                Some(record_text(&config, "87", next, Some(&text_file), || {
+                    "missing".into()
+                }))
+            } else {
+                let _ = std::fs::remove_file(texts_dir.join(".probe"));
+                None
+            };
+            std::fs::set_permissions(&texts_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if let Some(res) = outcome {
+                let err = res.unwrap_err();
+                assert!(err.contains("87.json"), "{err}");
+                assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), before_sidecar);
+                assert_eq!(
+                    std::fs::read_to_string(&config.registry).unwrap(),
+                    before_registry
+                );
+                assert!(
+                    tmp_files(&texts_dir).is_empty(),
+                    "{:?}",
+                    tmp_files(&texts_dir)
+                );
+            }
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn record_pdfs_updates_existing_sidecar_atomically_and_preserves_on_error() {
+        let tmp_files = |dir: &Path| -> Vec<String> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    name.ends_with(".tmp").then_some(name)
+                })
+                .collect()
+        };
+
+        let absent = pdf::tests::fake_program("absent");
+        let pdf = tiny_pdf("Synthetic Atomic Recorded Paper");
+        let (root, _) = unmarked_project("record-pdfs-atomic", "https://example.invalid/k.pdf");
+        let dir = root.join("sources/text");
+        let config = config::Config::load(None, &root).unwrap();
+
+        std::fs::write(dir.join("k.pdf"), &pdf).unwrap();
+        let plain = pdf::extract_text(pdf.as_bytes()).unwrap();
+        let text = old_text(&root, "k", &plain, None);
+        registry::update(&config.registry, |records| {
+            records[0].texts.push(text.clone());
+            Ok(())
+        })
+        .unwrap();
+        let sidecar = dir.join("k.json");
+
+        // Staging failure in a read-only directory preserves the existing
+        // sidecar and registry, and leaves zero .tmp leftovers.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let before_sidecar = std::fs::read_to_string(&sidecar).unwrap();
+            let before_registry = std::fs::read_to_string(&config.registry).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_enforced = std::fs::write(dir.join(".probe"), b"").is_err();
+            let outcome = if ro_enforced {
+                Some(record_pdfs(&config, &dir, false, &absent))
+            } else {
+                let _ = std::fs::remove_file(dir.join(".probe"));
+                None
+            };
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if let Some(res) = outcome {
+                let err = res.unwrap_err();
+                assert!(err.contains("k.json"), "{err}");
+                assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), before_sidecar);
+                assert_eq!(
+                    std::fs::read_to_string(&config.registry).unwrap(),
+                    before_registry
+                );
+                assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
+            }
+        }
+
+        // Atomic overwrite records pdf_sha256 in the existing sidecar with zero
+        // .tmp leftovers.
+        let found = record_pdfs(&config, &dir, false, &absent).unwrap();
+        assert_eq!(found.recorded, ["k"]);
+        let mut expected = text;
+        expected.set_extraction(registry::Extraction::Plain);
+        expected.set_pdf_sha256(http::sha256_hex(pdf.as_bytes()));
+        assert_eq!(sidecar_of(&root), expected);
+        assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
