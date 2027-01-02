@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::config::Config;
+use crate::derivative;
 
 pub const DRIVER_NAME: &str = "papers-registry";
 pub const DRIVER_DESC: &str = "papers rf.reference/1 by-key registry merge";
@@ -262,8 +263,7 @@ pub fn run_repo(config: &Config, dry_run: bool) -> Result<bool, String> {
     ];
     let update = apply_gitattributes(&existing, &rules);
     if update.changed && !dry_run {
-        std::fs::write(&gitattributes_path, &update.content)
-            .map_err(|e| format!("{}: {e}", gitattributes_path.display()))?;
+        derivative::write(&gitattributes_path, update.content.as_bytes())?;
     }
 
     let driver_changed = configure_driver(Some(&root), "--local", dry_run)?;
@@ -352,5 +352,84 @@ references.jsonl text merge=papers-registry
             ".research/papers/search.jsonl"
         );
         assert!(gitattributes_pattern(Path::new("my refs/references.jsonl")).is_err());
+    }
+
+    fn tmp_files(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.ends_with(".tmp").then_some(name)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn run_repo_writes_gitattributes_atomically_and_preserves_existing_on_error() {
+        let dir = std::env::temp_dir().join(format!("papers-setup-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&dir)
+            .status()
+            .expect("run git init");
+        assert!(init.success());
+        std::fs::write(
+            dir.join("research.toml"),
+            "[papers]\nregistry = \"references.jsonl\"\nsearch_log = \"search.jsonl\"\n",
+        )
+        .unwrap();
+        let config = Config::load(None, &dir).unwrap();
+        let gitattributes = dir.join(".gitattributes");
+
+        // Atomic create and overwrite with zero .tmp leftovers.
+        let initial = "*.pdf binary\n";
+        std::fs::write(&gitattributes, initial).unwrap();
+        assert_eq!(run_repo(&config, false), Ok(true));
+        let expected = "\
+*.pdf binary
+/references.jsonl merge=papers-registry
+/search.jsonl merge=union
+";
+        assert_eq!(std::fs::read_to_string(&gitattributes).unwrap(), expected);
+        assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
+
+        // Overwrite an existing rule atomically with zero .tmp leftovers.
+        let stale = "*.pdf binary\nreferences.jsonl merge=union\n";
+        std::fs::write(&gitattributes, stale).unwrap();
+        assert_eq!(run_repo(&config, false), Ok(true));
+        assert_eq!(
+            std::fs::read_to_string(&gitattributes).unwrap(),
+            "*.pdf binary\nreferences.jsonl merge=papers-registry\n/search.jsonl merge=union\n"
+        );
+        assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
+
+        // Staging error in a read-only repo root preserves existing .gitattributes
+        // and leaves zero .tmp files.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            std::fs::write(&gitattributes, initial).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_enforced = std::fs::write(dir.join(".probe"), b"").is_err();
+            let outcome = if ro_enforced {
+                Some(run_repo(&config, false))
+            } else {
+                let _ = std::fs::remove_file(dir.join(".probe"));
+                None
+            };
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if let Some(res) = outcome {
+                let err = res.unwrap_err();
+                assert!(err.contains(".gitattributes"), "{err}");
+                assert_eq!(std::fs::read_to_string(&gitattributes).unwrap(), initial);
+                assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
+            }
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
