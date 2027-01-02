@@ -649,13 +649,10 @@ fn write_state_file(
     ext: &str,
     content: &str,
 ) -> Result<PathBuf, String> {
-    let at = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
     let sha = http::sha256_hex(content.as_bytes());
     let path = state.join(format!("{prefix}-{}.{ext}", &sha[..12]));
-    if !path.exists() {
-        let tmp = path.with_extension(format!("{ext}.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, content).map_err(|e| at(&tmp, e))?;
-        std::fs::rename(&tmp, &path).map_err(|e| at(&path, e))?;
+    if !path.is_file() {
+        derivative::write(&path, content.as_bytes())?;
     }
     Ok(path)
 }
@@ -1306,5 +1303,110 @@ mod tests {
         let null_total = br#"{"is_error":false,"structured_output":{"items":[{"field":"task","value":"v","quote":"q"}]},"usage":{"input_tokens":10,"output_tokens":5},"total_cost_usd":null,"cost_usd":0.0}"#;
         let (_, usage) = parse_reply(null_total, "gemini-4-neon").unwrap();
         assert_eq!(usage.cost_usd, Some(0.0));
+    }
+
+    fn tmp_files(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.ends_with(".tmp").then_some(name)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn write_state_file_stages_atomically_and_cleans_up_on_write_and_rename_errors() {
+        let dir =
+            std::env::temp_dir().join(format!("papers-card-state-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Happy path: writes content-addressed file with zero .tmp leftovers.
+        let written = write_state_file(&dir, "card-settings", "json", SETTINGS_JSON).unwrap();
+        assert_eq!(std::fs::read_to_string(&written).unwrap(), SETTINGS_JSON);
+        assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
+
+        // Concurrent writers targeting a fresh content-addressed path do not collide.
+        let concurrent_dir = dir.join("concurrent");
+        std::fs::create_dir_all(&concurrent_dir).unwrap();
+        let handles: Vec<_> = (0..6usize)
+            .map(|_| {
+                let state = concurrent_dir.clone();
+                std::thread::spawn(move || {
+                    write_state_file(&state, "card-schema", "json", REPLY_SCHEMA.trim()).unwrap()
+                })
+            })
+            .collect();
+        let mut expected = None;
+        for h in handles {
+            let p = h.join().unwrap();
+            if let Some(ref prev) = expected {
+                assert_eq!(&p, prev);
+            } else {
+                expected = Some(p);
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(expected.unwrap()).unwrap(),
+            REPLY_SCHEMA.trim()
+        );
+        assert!(
+            tmp_files(&concurrent_dir).is_empty(),
+            "{:?}",
+            tmp_files(&concurrent_dir)
+        );
+
+        // Write/stage failure: missing state directory fails cleanly with no temp files.
+        let missing = dir.join("missing");
+        assert!(write_state_file(&missing, "card-settings", "json", SETTINGS_JSON).is_err());
+        assert!(!missing.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let ro_dir = dir.join("readonly");
+            std::fs::create_dir_all(&ro_dir).unwrap();
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_enforced = std::fs::write(ro_dir.join(".probe"), b"").is_err();
+            let outcome = if ro_enforced {
+                Some(write_state_file(
+                    &ro_dir,
+                    "card-settings",
+                    "json",
+                    SETTINGS_JSON,
+                ))
+            } else {
+                let _ = std::fs::remove_file(ro_dir.join(".probe"));
+                None
+            };
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if let Some(res) = outcome {
+                assert!(res.is_err());
+                assert!(tmp_files(&ro_dir).is_empty(), "{:?}", tmp_files(&ro_dir));
+            }
+        }
+
+        // Rename failure: target path occupied by a non-empty directory must fail
+        // and clean up the staged temporary file.
+        let rename_dir = dir.join("rename-fail");
+        std::fs::create_dir_all(&rename_dir).unwrap();
+        let sha = http::sha256_hex(SETTINGS_JSON.as_bytes());
+        let occupied = rename_dir.join(format!("card-settings-{}.json", &sha[..12]));
+        std::fs::create_dir_all(&occupied).unwrap();
+        std::fs::write(occupied.join("keep"), b"x").unwrap();
+
+        let err =
+            write_state_file(&rename_dir, "card-settings", "json", SETTINGS_JSON).unwrap_err();
+        assert!(err.contains("card-settings-"), "{err}");
+        assert!(
+            tmp_files(&rename_dir).is_empty(),
+            "rename failure must not leak .tmp files: {:?}",
+            tmp_files(&rename_dir)
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

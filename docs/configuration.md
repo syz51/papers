@@ -22,13 +22,15 @@ cache_dir = ".research/papers/cache"          # default: <state_dir>/papers/cach
 docling = ["uv", "run", "--quiet", "--no-project", "--with", "docling==2.150.0", "python", "-I"]  # default: the command that runs Python with Docling
 cards = false                       # default; `true` turns on `papers card`
 card_dir = "sources/cards"          # default: where cards are stored, one <key>.json each
-card_command = ["agy"]              # default: official Antigravity CLI (falls back to ~/.local/bin/agy; legacy alias: claude)
+card_command = ["agy"]              # default: official Antigravity CLI (falls back to ~/.local/bin/agy; legacy alias: claude, untested)
 card_model = "gemini-4-neon"        # default: the model a card is made with
 status_depth = { read = "full" }    # note status -> registry depth; default read = "method", skimmed = "abstract"
 cite_patterns = ['\[@(?P<key>[\w.-]+)\]']    # default: the two patterns under "cite"
 cite_replace = "[{n}]"              # default
 structure_headings = ['^論語.{2,4}第[一二三四五六七八九十]+\s']  # none by default: regexes for the body headings of plain texts (see schemas.md)
 ```
+
+`[papers] claude` is accepted only as a legacy alias for `card_command` (setting both is an error). The maintainer does not use Claude and does not intend to test anything using Claude; legacy Claude support is untested, and users or contributors may use or adapt it as they see fit.
 
 For details on `docling`, `card_command`, `status_depth`, `cite_patterns`, and `structure_headings`, see [commands.md](commands.md) and [schemas.md](schemas.md#structure-sidecars-rfpaper-structure1).
 
