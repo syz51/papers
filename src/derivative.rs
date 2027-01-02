@@ -78,8 +78,45 @@ fn temp_path_with_seq(path: &Path, seq: u64) -> PathBuf {
     path.with_file_name(name)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SEQ_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn next_temp_seq() -> u64 {
+    #[cfg(test)]
+    if let Some(seq) = TEST_SEQ_OVERRIDE.with(|cell| {
+        let cur = cell.get()?;
+        cell.set(Some(cur + 1));
+        Some(cur)
+    }) {
+        return seq;
+    }
+    NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+}
+
 fn next_temp_path(path: &Path) -> PathBuf {
-    temp_path_with_seq(path, NEXT_TEMP.fetch_add(1, Ordering::Relaxed))
+    temp_path_with_seq(path, next_temp_seq())
+}
+
+#[cfg(test)]
+pub(crate) fn temp_path_for_seq(path: &Path, seq: u64) -> PathBuf {
+    temp_path_with_seq(path, seq)
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_seq_start<T>(start: u64, f: impl FnOnce() -> T) -> (T, u64) {
+    struct Reset(Option<u64>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SEQ_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = TEST_SEQ_OVERRIDE.with(|cell| cell.replace(Some(start)));
+    let _reset = Reset(prev);
+    let out = f();
+    let end = TEST_SEQ_OVERRIDE.with(|cell| cell.get().unwrap_or(start));
+    (out, end)
 }
 
 /// Allocates a per-process unique sibling temporary path
@@ -104,12 +141,13 @@ pub fn reserve(path: &Path) -> StagedFile {
 /// (`<file>.<pid>.<seq>.tmp`) for `path`, cleaning up the temporary file if
 /// writing fails.
 pub fn stage(path: &Path, bytes: &[u8]) -> Result<StagedFile, String> {
-    stage_with_seq(path, bytes, || NEXT_TEMP.fetch_add(1, Ordering::Relaxed))
+    stage_with_seq(path, bytes, false, next_temp_seq)
 }
 
 fn stage_with_seq(
     path: &Path,
     bytes: &[u8],
+    sync: bool,
     mut next_seq: impl FnMut() -> u64,
 ) -> Result<StagedFile, String> {
     for _ in 0..MAX_TEMP_ATTEMPTS {
@@ -125,12 +163,16 @@ fn stage_with_seq(
                     temp,
                     active: true,
                 };
-                if let Err(e) = file.write_all(bytes) {
+                let write_res = file
+                    .write_all(bytes)
+                    .and_then(|()| if sync { file.sync_all() } else { Ok(()) });
+                if let Err(e) = write_res {
                     let msg = format!("{}: {e}", staged.temp.display());
                     drop(file);
                     staged.discard();
                     return Err(msg);
                 }
+                drop(file);
                 return Ok(staged);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -147,6 +189,13 @@ fn stage_with_seq(
 /// written whole to a per-process unique sibling temporary file, then renamed.
 pub fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     stage(path, bytes)?.commit()
+}
+
+/// Durable variant of [`write`]: writes `bytes` to a per-process unique
+/// sibling temporary file created with `create_new(true)`, calls `sync_all()`
+/// before closing the handle, and atomically renames it into place.
+pub fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    stage_with_seq(path, bytes, true, next_temp_seq)?.commit()
 }
 
 fn sha256_of(path: &Path) -> Option<String> {
@@ -441,7 +490,7 @@ mod tests {
         let stale = temp_path_with_seq(&target, 0);
         std::fs::write(&stale, b"stale-do-not-overwrite").unwrap();
         let mut seq = 0u64;
-        let staged = stage_with_seq(&target, b"fresh", || {
+        let staged = stage_with_seq(&target, b"fresh", false, || {
             let s = seq;
             seq += 1;
             s
@@ -462,6 +511,149 @@ mod tests {
         r1.discard();
         r2.discard();
 
+        assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_synced_retries_collisions_overwrites_atomically_and_preserves_target_on_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "papers-derivative-write-synced-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("state.json");
+
+        // Initial synced write leaves zero .tmp leftovers.
+        write_synced(&target, b"{\"v\":1}\n").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"v\":1}\n");
+        assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
+
+        // Collision retry + sentinel preservation + atomic overwrite (inode preserved on unix).
+        let sentinel = temp_path_for_seq(&target, 0);
+        std::fs::write(&sentinel, b"sentinel-do-not-clobber").unwrap();
+        #[cfg(unix)]
+        let mut original_handle = std::fs::File::open(&target).unwrap();
+
+        let (res, end_seq) = with_test_seq_start(0, || write_synced(&target, b"{\"v\":2}\n"));
+        res.unwrap();
+        assert_eq!(
+            end_seq, 2,
+            "seq 0 must collide via create_new and retry at seq 1"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"v\":2}\n");
+        assert_eq!(
+            std::fs::read(&sentinel).unwrap(),
+            b"sentinel-do-not-clobber"
+        );
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+
+            let mut from_old_inode = Vec::new();
+            original_handle.read_to_end(&mut from_old_inode).unwrap();
+            assert_eq!(
+                from_old_inode, b"{\"v\":1}\n",
+                "original inode must stay intact across atomic rename"
+            );
+        }
+        let sentinel_name = sentinel.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(tmp_files(&dir), vec![sentinel_name]);
+
+        // Exhausting MAX_TEMP_ATTEMPTS fails cleanly without clobbering or deleting the sentinel.
+        let err = stage_with_seq(&target, b"blocked", true, || 0).unwrap_err();
+        assert!(err.contains(&MAX_TEMP_ATTEMPTS.to_string()), "{err}");
+        assert_eq!(
+            std::fs::read(&sentinel).unwrap(),
+            b"sentinel-do-not-clobber"
+        );
+        std::fs::remove_file(&sentinel).unwrap();
+        assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
+
+        // Rename error (target is a non-empty directory) preserves target and colliding sentinel,
+        // and cleans up the newly staged temporary file.
+        let taken = dir.join("taken");
+        std::fs::create_dir_all(&taken).unwrap();
+        std::fs::write(taken.join("keep"), b"keep-me").unwrap();
+        let taken_sentinel = temp_path_for_seq(&taken, 0);
+        std::fs::write(&taken_sentinel, b"taken-sentinel").unwrap();
+        let (res, end_seq) = with_test_seq_start(0, || write_synced(&taken, b"new"));
+        let err = res.unwrap_err();
+        assert!(err.contains("taken"), "{err}");
+        assert_eq!(end_seq, 2);
+        assert_eq!(std::fs::read(taken.join("keep")).unwrap(), b"keep-me");
+        assert_eq!(std::fs::read(&taken_sentinel).unwrap(), b"taken-sentinel");
+        let taken_sentinel_name = taken_sentinel
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(tmp_files(&dir), vec![taken_sentinel_name]);
+        std::fs::remove_file(&taken_sentinel).unwrap();
+        assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
+
+        // Missing parent directory fails cleanly without creating any file.
+        assert!(write_synced(&dir.join("missing/state.json"), b"x").is_err());
+
+        // Staging error in a read-only directory preserves existing target and leaves zero .tmp files.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let ro_dir = dir.join("readonly");
+            std::fs::create_dir_all(&ro_dir).unwrap();
+            let ro_target = ro_dir.join("state.json");
+            std::fs::write(&ro_target, b"{\"before\":true}\n").unwrap();
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_enforced = std::fs::write(ro_dir.join(".probe"), b"").is_err();
+            let outcome = if ro_enforced {
+                Some(write_synced(&ro_target, b"{\"after\":true}\n"))
+            } else {
+                let _ = std::fs::remove_file(ro_dir.join(".probe"));
+                None
+            };
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if let Some(res) = outcome {
+                let err = res.unwrap_err();
+                assert!(err.contains("state.json"), "{err}");
+                assert_eq!(std::fs::read(&ro_target).unwrap(), b"{\"before\":true}\n");
+                assert!(tmp_files(&ro_dir).is_empty(), "{:?}", tmp_files(&ro_dir));
+            }
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_write_synced_calls_do_not_clobber_each_other() {
+        let dir = std::env::temp_dir().join(format!(
+            "papers-derivative-write-synced-concurrent-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("shared.json");
+
+        let handles: Vec<_> = (0..4usize)
+            .map(|tid| {
+                let target = target.clone();
+                thread::spawn(move || {
+                    for iter in 0..4usize {
+                        let body = format!("{{\"tid\":{tid},\"iter\":{iter}}}\n");
+                        write_synced(&target, body.as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let final_bytes = std::fs::read(&target).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&final_bytes).expect("final file must be valid, untorn JSON");
+        assert!(parsed.get("tid").is_some() && parsed.get("iter").is_some());
         assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
     }
